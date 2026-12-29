@@ -454,3 +454,15 @@ index 7c76681..9291c9a 100644
  		"PacketProcessorMixin",
  		"ScreenshotMixin",
  		"SDLEventHandlerMixin",
+diff --git a/src/main/resources/fabric.mod.json b/src/main/resources/fabric.mod.json
+index 8ce7ebf..91f8745 100644
+--- a/src/main/resources/fabric.mod.json
++++ b/src/main/resources/fabric.mod.json
+@@ -28,7 +28,6 @@
+ 		"java": ">=25"
+ 	},
+ 	"breaks": {
+-		"sodium": "*",
+ 		"iris": "*"
+ 	}
+ }
