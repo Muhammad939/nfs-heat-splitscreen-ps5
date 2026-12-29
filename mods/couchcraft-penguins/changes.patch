@@ -25,14 +25,20 @@ index f9164c6..47159a6 100644
  	public static CouchConfig get() {
  		return instance;
 diff --git a/src/main/java/dev/couchcraft/context/Couch.java b/src/main/java/dev/couchcraft/context/Couch.java
-index d7ccf73..ca0708d 100644
+index d7ccf73..7319756 100644
 --- a/src/main/java/dev/couchcraft/context/Couch.java
 +++ b/src/main/java/dev/couchcraft/context/Couch.java
-@@ -60,12 +60,20 @@ public final class Couch {
+@@ -60,12 +60,27 @@ public final class Couch {
  
  	// ---------------------------------------------------------------- lifecycle
  
 +	private static volatile int playerCount = 1;
++	private static volatile net.minecraft.client.multiplayer.@Nullable ClientLevel hostLevel;
++
++	/** P1's world, for code on other threads that looks while a guest without a world is live on the singleton. */
++	public static net.minecraft.client.multiplayer.@Nullable ClientLevel hostLevel() {
++		return hostLevel;
++	}
 +
 +	/** Players currently on the couch, the host included. Safe to read from the server thread. */
 +	public static int playerCount() {
@@ -45,10 +51,64 @@ index d7ccf73..ca0708d 100644
  
  	/** Called at the top of every frame, in the resting state. */
  	public static void frameStart(final Minecraft minecraft) {
++		hostLevel = minecraft.level;
 +		playerCount = (int)CONTEXTS.stream().filter(context -> !context.isRemoved()).count();
  		if (!ready()) {
  			if (!minecraft.isGameLoadFinished()) {
  				return;
+@@ -492,13 +507,17 @@ public final class Couch {
+ 			attachPad(guest, pad);
+ 		}
+ 
+-		connectGuest(minecraft, guest, profile);
++		requestConnect(guest, profile);
+ 		return guest;
+ 	}
+ 
+ 	/** Logs a waiting guest in as {@code profile} at the start of the next frame. */
+ 	public static void requestConnect(final PlayerContext guest, final Profile profile) {
+ 		PENDING_CONNECTS.put(guest, profile);
++		// Reserved now, so nobody else is handed the same profile while this one waits.
++		guest.profile = profile;
++		// They may wait behind another login, and a player with no world and no screen crashes the tick.
++		guest.gui.setScreen(new GenericMessageScreen(Component.translatableWithFallback("couchcraft.joining", "%s is joining…", profile.name())));
+ 	}
+ 
+ 	private record PendingJoin(@Nullable Gamepad pad, Profile profile) {
+@@ -508,14 +527,15 @@ public final class Couch {
+ 	private static final Map<PlayerContext, Profile> PENDING_CONNECTS = new IdentityHashMap<>();
+ 
+ 	private static void processPendingJoins(final Minecraft minecraft) {
+-		if (!PENDING_CONNECTS.isEmpty()) {
+-			Map<PlayerContext, Profile> connects = new IdentityHashMap<>(PENDING_CONNECTS);
+-			PENDING_CONNECTS.clear();
+-			connects.forEach((guest, profile) -> {
+-				if (!guest.removed && guest.connection == null) {
+-					connectGuest(minecraft, guest, profile);
+-				}
+-			});
++		// One login at a time: Fabric's configuration networking is global, so mods that use it disconnect a guest who
++		// joins while another one is still connecting.
++		boolean connecting = CONTEXTS.stream().anyMatch(context -> !context.removed && context.connection != null && context.player() == null);
++		if (!connecting && !PENDING_CONNECTS.isEmpty()) {
++			PlayerContext next = PENDING_CONNECTS.keySet().stream().min(java.util.Comparator.comparingInt(context -> context.slot)).orElseThrow();
++			Profile profile = PENDING_CONNECTS.remove(next);
++			if (!next.removed && next.connection == null) {
++				connectGuest(minecraft, next, profile);
++			}
+ 		}
+ 
+ 		if (!PENDING_JOINS.isEmpty()) {
+@@ -575,7 +595,8 @@ public final class Couch {
+ 	/** Logs {@code guest} into the world as {@code profile}: the server saves them under the profile's fixed ID. */
+ 	private static void connectGuest(final Minecraft minecraft, final PlayerContext guest, final Profile profile) {
+ 		IntegratedServer server = minecraft.getSingleplayerServer();
+-		if (server == null || Profiles.inUse(profile)) {
++		PlayerContext holder = Profiles.playerUsing(profile);
++		if (server == null || holder != null && holder != guest) {
+ 			requestRemove(guest);
+ 			return;
+ 		}
 diff --git a/src/main/java/dev/couchcraft/gui/CouchScreen.java b/src/main/java/dev/couchcraft/gui/CouchScreen.java
 index e062834..fd7b663 100644
 --- a/src/main/java/dev/couchcraft/gui/CouchScreen.java
@@ -466,6 +526,37 @@ index 724effe..2ccdfab 100644
 +		}
  	}
  }
+diff --git a/src/main/java/dev/couchcraft/mixin/SereneSeasonsMixin.java b/src/main/java/dev/couchcraft/mixin/SereneSeasonsMixin.java
+new file mode 100644
+index 0000000..8b881c6
+--- /dev/null
++++ b/src/main/java/dev/couchcraft/mixin/SereneSeasonsMixin.java
+@@ -0,0 +1,25 @@
++package dev.couchcraft.mixin;
++
++import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
++import dev.couchcraft.context.Couch;
++import net.minecraft.client.multiplayer.ClientLevel;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Pseudo;
++import org.spongepowered.asm.mixin.injection.At;
++
++/**
++ * Serene Seasons tints grass on worker threads using {@code Minecraft.level}, which is briefly null while a joining
++ * player is live on the singleton. Without this the game crashes. Does nothing when the mod is not installed.
++ */
++@Pseudo
++@Mixin(targets = {"sereneseasons.util.SeasonColorUtil", "sereneseasons.season.SeasonColorHandlers"})
++public abstract class SereneSeasonsMixin {
++	@ModifyExpressionValue(
++		method = {"applySeasonalGrassColouring", "applySeasonalFoliageColouring", "resolveColors"},
++		at = @At(value = "FIELD", target = "Lnet/minecraft/client/Minecraft;level:Lnet/minecraft/client/multiplayer/ClientLevel;"),
++		require = 0
++	)
++	private static ClientLevel couchcraft$neverWithoutAWorld(final ClientLevel level) {
++		return level != null ? level : Couch.hostLevel();
++	}
++}
 diff --git a/src/main/java/dev/couchcraft/profile/Profile.java b/src/main/java/dev/couchcraft/profile/Profile.java
 index 33c827c..78c2420 100644
 --- a/src/main/java/dev/couchcraft/profile/Profile.java
@@ -523,17 +614,19 @@ index 7b2dcd9..ef8b933 100644
  		}
  
 diff --git a/src/main/resources/couchcraft.mixins.json b/src/main/resources/couchcraft.mixins.json
-index 7c76681..2b42a7e 100644
+index 7c76681..78cbba4 100644
 --- a/src/main/resources/couchcraft.mixins.json
 +++ b/src/main/resources/couchcraft.mixins.json
-@@ -13,6 +13,7 @@
+@@ -13,7 +13,9 @@
  		"LevelExtractorMixin",
  		"MinecraftMixin",
  		"MouseHandlerMixin",
 +		"OptionsMixin",
  		"PauseScreenMixin",
++		"SereneSeasonsMixin",
  		"PacketProcessorMixin",
  		"ScreenshotMixin",
+ 		"SDLEventHandlerMixin",
 diff --git a/src/main/resources/fabric.mod.json b/src/main/resources/fabric.mod.json
 index 8ce7ebf..91f8745 100644
 --- a/src/main/resources/fabric.mod.json
