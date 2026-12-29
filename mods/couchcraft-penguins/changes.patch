@@ -238,8 +238,41 @@ index d7ccf73..ad28764 100644
  		LOGGER.info("[Couchcraft] {} left", context.name);
  		try (Scope ignored = enter(context)) {
  			if (context.connection != null && context.connection.isConnected()) {
+diff --git a/src/main/java/dev/couchcraft/context/Layouts.java b/src/main/java/dev/couchcraft/context/Layouts.java
+index 682c103..518e646 100644
+--- a/src/main/java/dev/couchcraft/context/Layouts.java
++++ b/src/main/java/dev/couchcraft/context/Layouts.java
+@@ -1,6 +1,7 @@
+ package dev.couchcraft.context;
+ 
+ import java.util.ArrayList;
++import java.util.Collections;
+ import java.util.List;
+ 
+ /**
+@@ -14,7 +15,9 @@ public final class Layouts {
+ 		/** P1 on top, P2 below: the classic console default. */
+ 		STACKED,
+ 		/** P1 left, P2 right. */
+-		SIDE_BY_SIDE
++		SIDE_BY_SIDE,
++		/** P2 left, P1 right. */
++		SIDE_BY_SIDE_SWAPPED
+ 	}
+ 
+ 	public static int dividerThickness(final int windowHeight) {
+@@ -40,6 +43,9 @@ public final class Layouts {
+ 				} else {
+ 					result.add(new Viewport(0, 0, leftW, height));
+ 					result.add(new Viewport(rightX, 0, rightW, height));
++					if (twoPlayer == TwoPlayer.SIDE_BY_SIDE_SWAPPED) {
++						Collections.reverse(result);
++					}
+ 				}
+ 			}
+ 			case 3 -> {
 diff --git a/src/main/java/dev/couchcraft/gui/CouchScreen.java b/src/main/java/dev/couchcraft/gui/CouchScreen.java
-index e062834..fe3313a 100644
+index e062834..a7987e9 100644
 --- a/src/main/java/dev/couchcraft/gui/CouchScreen.java
 +++ b/src/main/java/dev/couchcraft/gui/CouchScreen.java
 @@ -67,6 +67,16 @@ public final class CouchScreen extends OptionsSubScreen {
@@ -327,7 +360,22 @@ index e062834..fe3313a 100644
  				value -> Math.round(value * 100.0) + "%"
  			),
  			new CouchSlider(
-@@ -285,6 +303,8 @@ public final class CouchScreen extends OptionsSubScreen {
+@@ -258,9 +276,11 @@ public final class CouchScreen extends OptionsSubScreen {
+ 		);
+ 		this.list.addSmall(
+ 			CycleButton.<Layouts.TwoPlayer>builder(
+-					layout -> layout == Layouts.TwoPlayer.STACKED
+-						? text("couchcraft.screen.stacked", "Stacked")
+-						: text("couchcraft.screen.side_by_side", "Side by side"),
++					layout -> switch (layout) {
++						case STACKED -> text("couchcraft.screen.stacked", "Stacked");
++						case SIDE_BY_SIDE -> text("couchcraft.screen.p1_left", "P1 left");
++						case SIDE_BY_SIDE_SWAPPED -> text("couchcraft.screen.p1_right", "P1 right");
++					},
+ 					config.twoPlayerLayout()
+ 				)
+ 				.withValues(Layouts.TwoPlayer.values())
+@@ -285,6 +305,8 @@ public final class CouchScreen extends OptionsSubScreen {
  			for (PlayerContext context : Couch.contexts()) {
  				builder.append(context.slot).append(context.name).append(';');
  			}
@@ -338,7 +386,7 @@ index e062834..fe3313a 100644
  		builder.append('|');
 diff --git a/src/main/java/dev/couchcraft/gui/SensitivityWidget.java b/src/main/java/dev/couchcraft/gui/SensitivityWidget.java
 new file mode 100644
-index 0000000..28d24f5
+index 0000000..c79263c
 --- /dev/null
 +++ b/src/main/java/dev/couchcraft/gui/SensitivityWidget.java
 @@ -0,0 +1,37 @@
@@ -370,7 +418,7 @@ index 0000000..28d24f5
 +		}
 +
 +		return new CouchSlider(
-+			Component.translatableWithFallback("couchcraft.screen.my_sensitivity", "%s sensitivity", profile.name()),
++			Component.translatableWithFallback("couchcraft.screen.my_sensitivity", "Sensitivity"),
 +			0.0,
 +			1.0,
 +			profile::sensitivity,
@@ -792,10 +840,10 @@ index 0000000..ed406f9
 +	}
 +}
 diff --git a/src/main/java/dev/couchcraft/mixin/PauseScreenMixin.java b/src/main/java/dev/couchcraft/mixin/PauseScreenMixin.java
-index 724effe..2ccdfab 100644
+index 724effe..8c822d0 100644
 --- a/src/main/java/dev/couchcraft/mixin/PauseScreenMixin.java
 +++ b/src/main/java/dev/couchcraft/mixin/PauseScreenMixin.java
-@@ -1,7 +1,11 @@
+@@ -1,8 +1,13 @@
  package dev.couchcraft.mixin;
  
  import com.llamalad7.mixinextras.sugar.Local;
@@ -805,18 +853,58 @@ index 724effe..2ccdfab 100644
 +import dev.couchcraft.gui.SensitivityWidget;
 +import net.minecraft.client.gui.components.AbstractWidget;
  import net.minecraft.client.gui.components.Button;
++import net.minecraft.client.gui.components.events.GuiEventListener;
  import net.minecraft.client.gui.layouts.GridLayout;
  import net.minecraft.client.gui.screens.PauseScreen;
-@@ -33,5 +37,12 @@ public abstract class PauseScreenMixin extends Screen {
- 				.build(),
- 			2
- 		);
-+
+ import net.minecraft.client.gui.screens.Screen;
+@@ -24,14 +29,41 @@ public abstract class PauseScreenMixin extends Screen {
+ 		at = @At(value = "INVOKE", target = "Lnet/minecraft/network/chat/CommonComponents;disconnectButtonLabel(Z)Lnet/minecraft/network/chat/Component;")
+ 	)
+ 	private void couchcraft$addCouchButton(final CallbackInfo ci, @Local final GridLayout.RowHelper helper) {
+-		helper.addChild(
+-			Button.builder(
+-					Component.translatableWithFallback("couchcraft.screen.open", "Couch Co-op…"),
+-					button -> this.minecraft.gui.setScreen(new CouchScreen(this))
+-				)
+-				.width(204)
+-				.build(),
+-			2
+-		);
++		// One row for both, so the menu stays short enough for Save and Quit to fit in a split view.
 +		PlayerContext player = Couch.current();
 +		AbstractWidget sensitivity = player == null ? null : SensitivityWidget.create(player);
-+		if (sensitivity != null) {
-+			sensitivity.setWidth(204);
-+			helper.addChild(sensitivity, 2);
++		Button couch = Button.builder(
++				Component.translatableWithFallback("couchcraft.screen.open", "Couch Co-op…"),
++				button -> this.minecraft.gui.setScreen(new CouchScreen(this))
++			)
++			.width(sensitivity == null ? 204 : 98)
++			.build();
++		if (sensitivity == null) {
++			helper.addChild(couch, 2);
++		} else {
++			sensitivity.setWidth(98);
++			helper.addChild(couch);
++			helper.addChild(sensitivity);
++		}
++	}
++
++	/** Other mods add rows too: if the bottom of the menu (Save and Quit) is off the screen, move everything up. */
++	@Inject(method = "init", at = @At("TAIL"))
++	private void couchcraft$keepQuitOnScreen(final CallbackInfo ci) {
++		int bottom = 0;
++		for (GuiEventListener child : this.children()) {
++			if (child instanceof AbstractWidget widget) {
++				bottom = Math.max(bottom, widget.getY() + widget.getHeight());
++			}
++		}
++
++		int overflow = bottom + 4 - this.height;
++		if (overflow > 0) {
++			for (GuiEventListener child : this.children()) {
++				if (child instanceof AbstractWidget widget) {
++					widget.setY(widget.getY() - overflow);
++				}
++			}
 +		}
  	}
  }
