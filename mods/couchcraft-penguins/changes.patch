@@ -1,84 +1,101 @@
 diff --git a/src/main/java/dev/couchcraft/CouchConfig.java b/src/main/java/dev/couchcraft/CouchConfig.java
-index f9164c6..1bd5955 100644
+index f9164c6..47159a6 100644
 --- a/src/main/java/dev/couchcraft/CouchConfig.java
 +++ b/src/main/java/dev/couchcraft/CouchConfig.java
-@@ -30,12 +30,18 @@ public final class CouchConfig {
- 	/** Full-tilt right stick turn speed, degrees per second. */
- 	public float lookSpeedYaw = 280.0F;
- 	public float lookSpeedPitch = 190.0F;
-+	/** Multiplies both look speeds; changed with the Look speed button in Couch Co-op. */
-+	public float lookSensitivity = 1.4F;
+@@ -27,15 +27,17 @@ public final class CouchConfig {
+ 	public String[] guestNames = {"Player2", "Player3", "Player4"};
+ 	/** When the world has cheats enabled, guests may use commands too. */
+ 	public boolean guestsInheritCheats = true;
+-	/** Full-tilt right stick turn speed, degrees per second. */
+-	public float lookSpeedYaw = 280.0F;
+-	public float lookSpeedPitch = 190.0F;
  	public boolean invertLookY = false;
 -	public float stickDeadzone = 0.16F;
-+	public float stickDeadzone = 0.12F;
++	public float padDeadzone = 0.05F;
  	/** Full-tilt menu cursor speed, GUI pixels per second. */
  	public float cursorSpeed = 300.0F;
  	public boolean rumble = true;
  	public boolean showJoinHint = true;
 +	/** Lowers render distance and clouds while friends are playing. Your saved video settings are not changed. */
 +	public boolean performanceMode = true;
-+	public int renderDistanceTwoPlayers = 8;
-+	public int renderDistanceThreeOrMore = 5;
++	public int sharedRenderDistanceTwo = 6;
++	public int sharedRenderDistanceMany = 4;
++	public int sharedSimulationDistance = 5;
  
  	public static CouchConfig get() {
  		return instance;
 diff --git a/src/main/java/dev/couchcraft/context/Couch.java b/src/main/java/dev/couchcraft/context/Couch.java
-index d7ccf73..3cac395 100644
+index d7ccf73..ca0708d 100644
 --- a/src/main/java/dev/couchcraft/context/Couch.java
 +++ b/src/main/java/dev/couchcraft/context/Couch.java
-@@ -60,6 +60,18 @@ public final class Couch {
+@@ -60,12 +60,20 @@ public final class Couch {
  
  	// ---------------------------------------------------------------- lifecycle
  
-+	/** Players currently on the couch, the host included. */
-+	public static int playerCount() {
-+		int count = 0;
-+		for (PlayerContext context : CONTEXTS) {
-+			if (!context.isRemoved()) {
-+				count++;
-+			}
-+		}
++	private static volatile int playerCount = 1;
 +
-+		return count;
++	/** Players currently on the couch, the host included. Safe to read from the server thread. */
++	public static int playerCount() {
++		return playerCount;
 +	}
 +
  	public static boolean ready() {
  		return !CONTEXTS.isEmpty();
  	}
+ 
+ 	/** Called at the top of every frame, in the resting state. */
+ 	public static void frameStart(final Minecraft minecraft) {
++		playerCount = (int)CONTEXTS.stream().filter(context -> !context.isRemoved()).count();
+ 		if (!ready()) {
+ 			if (!minecraft.isGameLoadFinished()) {
+ 				return;
 diff --git a/src/main/java/dev/couchcraft/gui/CouchScreen.java b/src/main/java/dev/couchcraft/gui/CouchScreen.java
-index e062834..c057f2e 100644
+index e062834..870dfbc 100644
 --- a/src/main/java/dev/couchcraft/gui/CouchScreen.java
 +++ b/src/main/java/dev/couchcraft/gui/CouchScreen.java
-@@ -49,6 +49,7 @@ public final class CouchScreen extends OptionsSubScreen {
- 	protected void addOptions() {
- 		this.signature = signature();
- 		this.refreshers.clear();
-+		this.list.addBig(this.lookSpeedButton());
- 		this.addPlayers();
- 		this.addProfiles();
- 		this.addControllers();
-@@ -57,6 +58,19 @@ public final class CouchScreen extends OptionsSubScreen {
+@@ -227,24 +227,14 @@ public final class CouchScreen extends OptionsSubScreen {
+ 		CouchConfig config = CouchConfig.get();
+ 		this.list.addHeader(text("couchcraft.screen.settings", "Controller settings"));
+ 		this.list.addSmall(
+-			new CouchSlider(
+-				text("couchcraft.screen.look_speed", "Look speed"),
+-				60.0,
+-				600.0,
+-				() -> config.lookSpeedYaw,
+-				value -> {
+-					// Keep vertical look proportional to horizontal, as in the defaults (280 / 190).
+-					config.lookSpeedYaw = (float)value;
+-					config.lookSpeedPitch = (float)(value * 190.0 / 280.0);
+-				},
+-				value -> Math.round(value) + "°/s"
+-			),
++			// Minecraft's own slider, so the pad and the Controls menu share one setting.
++			this.minecraft.options.sensitivity().createButton(this.minecraft.options),
+ 			CycleButton.onOffBuilder(config.invertLookY)
+ 				.create(text("couchcraft.screen.invert", "Invert look"), (button, value) -> config.invertLookY = value)
+ 		);
+ 		this.list.addSmall(
+ 			new CouchSlider(
+-				text("couchcraft.screen.deadzone", "Stick deadzone"), 0.05, 0.40, () -> config.stickDeadzone, value -> config.stickDeadzone = (float)value,
++				text("couchcraft.screen.deadzone", "Stick deadzone"), 0.05, 0.40, () -> config.padDeadzone, value -> config.padDeadzone = (float)value,
+ 				value -> Math.round(value * 100.0) + "%"
+ 			),
+ 			new CouchSlider(
+diff --git a/src/main/java/dev/couchcraft/input/CouchInput.java b/src/main/java/dev/couchcraft/input/CouchInput.java
+index 7aec3cb..358de8d 100644
+--- a/src/main/java/dev/couchcraft/input/CouchInput.java
++++ b/src/main/java/dev/couchcraft/input/CouchInput.java
+@@ -28,7 +28,7 @@ public final class CouchInput extends KeyboardInput {
+ 			return;
+ 		}
  
- 	// ---------------------------------------------------------------- players
- 
-+	private static Component lookSpeedLabel() {
-+		return text("couchcraft.screen.look_speed", "Look speed: %s", Math.round(CouchConfig.get().lookSensitivity * 100) + "%");
-+	}
-+
-+	private Button lookSpeedButton() {
-+		return Button.builder(lookSpeedLabel(), button -> {
-+			CouchConfig config = CouchConfig.get();
-+			config.lookSensitivity = config.lookSensitivity >= 2.15F ? 1.0F : config.lookSensitivity + 0.4F;
-+			CouchConfig.save();
-+			button.setMessage(lookSpeedLabel());
-+		}).width(310).build();
-+	}
-+
- 	private void addPlayers() {
- 		this.list.addHeader(text("couchcraft.screen.players", "Players"));
- 		if (!Couch.ready()) {
+-		float[] stick = PadMath.radial(context.pad.leftX(), context.pad.leftY(), CouchConfig.get().stickDeadzone);
++		float[] stick = PadMath.radial(context.pad.leftX(), context.pad.leftY(), CouchConfig.get().padDeadzone);
+ 		float left = -stick[0];
+ 		float forward = -stick[1];
+ 		if (left == 0.0F && forward == 0.0F) {
 diff --git a/src/main/java/dev/couchcraft/input/PadController.java b/src/main/java/dev/couchcraft/input/PadController.java
-index 9c1386e..3a83c51 100644
+index 9c1386e..c71a457 100644
 --- a/src/main/java/dev/couchcraft/input/PadController.java
 +++ b/src/main/java/dev/couchcraft/input/PadController.java
 @@ -17,6 +17,7 @@ import net.minecraft.client.gui.screens.Screen;
@@ -89,10 +106,13 @@ index 9c1386e..3a83c51 100644
  import net.minecraft.util.Util;
  import net.minecraft.world.entity.player.Inventory;
  import org.jspecify.annotations.Nullable;
-@@ -47,6 +48,11 @@ public final class PadController {
+@@ -47,6 +48,14 @@ public final class PadController {
  	/** Frames left to wait for a {@link CursorHint} target to get its position (list rows are placed when drawn). */
  	private int hintFramesLeft;
  	private long lastPadActivityNanos;
++	/** Full-tilt turn speed in degrees per second with Sensitivity at its default. */
++	private static final double LOOK_SPEED_YAW = 200.0;
++	private static final double LOOK_SPEED_PITCH = 180.0;
 +	private static final long LONG_PRESS_NANOS = 400_000_000L;
 +	private long dropSince = -1L;
 +	private boolean droppedStack;
@@ -101,7 +121,7 @@ index 9c1386e..3a83c51 100644
  
  	public PadController(final PlayerContext context) {
  		this.context = context;
-@@ -54,16 +60,14 @@ public final class PadController {
+@@ -54,16 +63,14 @@ public final class PadController {
  
  	/** Gameplay key bindings driven by face buttons, sticks and triggers. */
  	private enum Binding {
@@ -122,7 +142,7 @@ index 9c1386e..3a83c51 100644
  
  		final int button;
  
-@@ -74,14 +78,11 @@ public final class PadController {
+@@ -74,14 +81,11 @@ public final class PadController {
  		KeyMapping mapping(final Options options) {
  			return switch (this) {
  				case JUMP -> options.keyJump;
@@ -138,7 +158,7 @@ index 9c1386e..3a83c51 100644
  				case SWAP_HANDS -> options.keySwapOffhand;
  			};
  		}
-@@ -89,7 +90,7 @@ public final class PadController {
+@@ -89,7 +93,7 @@ public final class PadController {
  
  	public void frame(final Minecraft minecraft) {
  		long now = Util.getNanos();
@@ -147,7 +167,7 @@ index 9c1386e..3a83c51 100644
  		this.lastFrameNanos = now;
  		Gamepad pad = this.context.pad;
  		if (pad == null) {
-@@ -170,6 +171,13 @@ public final class PadController {
+@@ -170,6 +174,13 @@ public final class PadController {
  			}
  		}
  
@@ -161,10 +181,16 @@ index 9c1386e..3a83c51 100644
  		if (pad.pressed(Gamepad.START)) {
  			minecraft.pauseGame(false);
  			return;
-@@ -178,15 +186,77 @@ public final class PadController {
+@@ -178,22 +189,85 @@ public final class PadController {
  		this.look(player, pad, dt);
  	}
  
+-	private void look(final LocalPlayer player, final Gamepad pad, final float dt) {
+-		CouchConfig config = CouchConfig.get();
+-		float x = PadMath.curve(pad.rightX(), config.stickDeadzone);
+-		float y = PadMath.curve(pad.rightY(), config.stickDeadzone);
+-		if (x == 0.0F && y == 0.0F) {
+-			return;
 +	/** D-pad down drops one item, or the whole stack when held. BACK changes view, or shows the player list when held. */
 +	private void dropAndView(final Minecraft minecraft, final Gamepad pad, final LocalPlayer player) {
 +		Options options = minecraft.options;
@@ -172,8 +198,11 @@ index 9c1386e..3a83c51 100644
 +		if (pad.pressed(Gamepad.DPAD_DOWN)) {
 +			this.dropSince = now;
 +			this.droppedStack = false;
-+		}
-+
+ 		}
+ 
+-		float scale = player.isScoping() ? 0.2F : 1.0F;
+-		double yawDegrees = x * config.lookSpeedYaw * dt * scale;
+-		double pitchDegrees = y * config.lookSpeedPitch * dt * scale * (config.invertLookY ? -1.0F : 1.0F);
 +		if (this.dropSince >= 0L) {
 +			if (!pad.held(Gamepad.DPAD_DOWN)) {
 +				if (!this.droppedStack) {
@@ -222,27 +251,23 @@ index 9c1386e..3a83c51 100644
 +		access.couchcraft$setClickCount(access.couchcraft$clickCount() + 1);
 +	}
 +
- 	private void look(final LocalPlayer player, final Gamepad pad, final float dt) {
- 		CouchConfig config = CouchConfig.get();
--		float x = PadMath.curve(pad.rightX(), config.stickDeadzone);
--		float y = PadMath.curve(pad.rightY(), config.stickDeadzone);
-+		float[] stick = PadMath.radial(pad.rightX(), pad.rightY(), config.stickDeadzone);
-+		// Gentler than a square curve, which turned at under a fifth of full speed with the stick half way.
-+		float boost = (float)Math.pow(Math.hypot(stick[0], stick[1]), 0.4) * config.lookSensitivity;
-+		float x = stick[0] * boost;
-+		float y = stick[1] * boost;
- 		if (x == 0.0F && y == 0.0F) {
- 			return;
- 		}
- 
--		float scale = player.isScoping() ? 0.2F : 1.0F;
++	private void look(final LocalPlayer player, final Gamepad pad, final float dt) {
++		CouchConfig config = CouchConfig.get();
++		float[] stick = PadMath.radial(pad.rightX(), pad.rightY(), config.padDeadzone);
++		// Gentle curve: the console port already trims the stick, so a squared response felt like a delay.
++		float length = (float)Math.sqrt(Math.hypot(stick[0], stick[1]));
++		float x = stick[0] * length;
++		float y = stick[1] * length;
 +		ItemUseAnimation using = player.isUsingItem() ? player.getUseItem().getUseAnimation() : null;
 +		boolean aiming = using == ItemUseAnimation.BOW || using == ItemUseAnimation.CROSSBOW || using == ItemUseAnimation.TRIDENT;
 +		float scale = player.isScoping() ? 0.2F : aiming ? 0.6F : 1.0F;
- 		double yawDegrees = x * config.lookSpeedYaw * dt * scale;
- 		double pitchDegrees = y * config.lookSpeedPitch * dt * scale * (config.invertLookY ? -1.0F : 1.0F);
++		// Minecraft's own Sensitivity slider, with the same response the mouse gets: 100% on the slider is 1x.
++		double slider = Minecraft.getInstance().options.sensitivity().get() * 0.6 + 0.2;
++		double sensitivity = slider * slider * slider * 8.0;
++		double yawDegrees = x * LOOK_SPEED_YAW * sensitivity * dt * scale;
++		double pitchDegrees = y * LOOK_SPEED_PITCH * sensitivity * dt * scale * (config.invertLookY ? -1.0F : 1.0F);
  		// Entity.turn works in mouse units of 0.15 degrees.
-@@ -194,6 +264,8 @@ public final class PadController {
+ 		player.turn(yawDegrees / 0.15, pitchDegrees / 0.15);
  	}
  
  	private void releaseWorldBindings(final Options options) {
@@ -251,7 +276,18 @@ index 9c1386e..3a83c51 100644
  		for (Binding binding : Binding.values()) {
  			if (this.holding[binding.ordinal()]) {
  				binding.mapping(options).setDown(false);
-@@ -279,8 +351,8 @@ public final class PadController {
+@@ -248,8 +322,8 @@ public final class PadController {
+ 		}
+ 
+ 		CouchConfig config = CouchConfig.get();
+-		float sx = PadMath.curve(pad.leftX(), config.stickDeadzone);
+-		float sy = PadMath.curve(pad.leftY(), config.stickDeadzone);
++		float sx = PadMath.curve(pad.leftX(), config.padDeadzone);
++		float sy = PadMath.curve(pad.leftY(), config.padDeadzone);
+ 		double dx = sx * config.cursorSpeed * screenPerGui * dt;
+ 		double dy = sy * config.cursorSpeed * screenPerGui * dt;
+ 		double slot = 18.0 * screenPerGui;
+@@ -279,10 +353,10 @@ public final class PadController {
  
  		long handle = window.handle();
  		this.mirrorButton(minecraft, pad, handle, Gamepad.A, MOUSE_LEFT, 0);
@@ -260,11 +296,50 @@ index 9c1386e..3a83c51 100644
 +		this.mirrorButton(minecraft, pad, handle, Gamepad.X, MOUSE_RIGHT, 0);
 +		this.mirrorButton(minecraft, pad, handle, Gamepad.Y, MOUSE_LEFT, SHIFT_MODIFIER);
  
- 		float scroll = PadMath.curve(pad.rightY(), config.stickDeadzone);
+-		float scroll = PadMath.curve(pad.rightY(), config.stickDeadzone);
++		float scroll = PadMath.curve(pad.rightY(), config.padDeadzone);
  		this.scrollAccumulator += -scroll * dt * 14.0;
+ 		while (Math.abs(this.scrollAccumulator) >= 1.0) {
+ 			double step = Math.signum(this.scrollAccumulator);
+diff --git a/src/main/java/dev/couchcraft/mixin/IntegratedServerMixin.java b/src/main/java/dev/couchcraft/mixin/IntegratedServerMixin.java
+index 49f1d33..bca0951 100644
+--- a/src/main/java/dev/couchcraft/mixin/IntegratedServerMixin.java
++++ b/src/main/java/dev/couchcraft/mixin/IntegratedServerMixin.java
+@@ -1,5 +1,6 @@
+ package dev.couchcraft.mixin;
+ 
++import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
+ import dev.couchcraft.CouchConfig;
+ import dev.couchcraft.context.Couch;
+ import net.minecraft.client.server.IntegratedServer;
+@@ -13,6 +14,24 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+ /** Runs on the server thread. If the world allows commands, couch guests may use them like the host. */
+ @Mixin(IntegratedServer.class)
+ public abstract class IntegratedServerMixin {
++	/** The server reads the saved render distance, so without this it still loads all of it around every player. */
++	@ModifyExpressionValue(method = "tickServer", at = @At(value = "INVOKE", target = "Ljava/lang/Integer;intValue()I", ordinal = 0))
++	private int couchcraft$capViewDistance(final int original) {
++		CouchConfig config = CouchConfig.get();
++		int players = Couch.playerCount();
++		if (!config.performanceMode || players < 2) {
++			return original;
++		}
++
++		return Math.min(original, Math.max(2, players == 2 ? config.sharedRenderDistanceTwo : config.sharedRenderDistanceMany));
++	}
++
++	@ModifyExpressionValue(method = "tickServer", at = @At(value = "INVOKE", target = "Ljava/lang/Integer;intValue()I", ordinal = 1))
++	private int couchcraft$capSimulationDistance(final int original) {
++		CouchConfig config = CouchConfig.get();
++		return config.performanceMode && Couch.playerCount() > 1 ? Math.min(original, Math.max(5, config.sharedSimulationDistance)) : original;
++	}
++
+ 	@Inject(method = "getProfilePermissions", at = @At("HEAD"), cancellable = true)
+ 	private void couchcraft$guestsAreFamily(final NameAndId nameAndId, final CallbackInfoReturnable<LevelBasedPermissionSet> cir) {
+ 		if (CouchConfig.get().guestsInheritCheats
 diff --git a/src/main/java/dev/couchcraft/mixin/OptionsMixin.java b/src/main/java/dev/couchcraft/mixin/OptionsMixin.java
 new file mode 100644
-index 0000000..81655bf
+index 0000000..ed406f9
 --- /dev/null
 +++ b/src/main/java/dev/couchcraft/mixin/OptionsMixin.java
 @@ -0,0 +1,30 @@
@@ -289,13 +364,13 @@ index 0000000..81655bf
 +			return original;
 +		}
 +
-+		int cap = players == 2 ? config.renderDistanceTwoPlayers : config.renderDistanceThreeOrMore;
++		int cap = players == 2 ? config.sharedRenderDistanceTwo : config.sharedRenderDistanceMany;
 +		return Math.min(original, Math.max(2, cap));
 +	}
 +
 +	@ModifyReturnValue(method = "getCloudStatus", at = @At("RETURN"))
 +	private CloudStatus couchcraft$noCloudsForACrowd(final CloudStatus original) {
-+		return CouchConfig.get().performanceMode && Couch.playerCount() > 2 ? CloudStatus.OFF : original;
++		return CouchConfig.get().performanceMode && Couch.playerCount() > 1 ? CloudStatus.OFF : original;
 +	}
 +}
 diff --git a/src/main/resources/couchcraft.mixins.json b/src/main/resources/couchcraft.mixins.json
