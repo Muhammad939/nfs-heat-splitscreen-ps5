@@ -25,11 +25,72 @@ index f9164c6..47159a6 100644
  	public static CouchConfig get() {
  		return instance;
 diff --git a/src/main/java/dev/couchcraft/context/Couch.java b/src/main/java/dev/couchcraft/context/Couch.java
-index d7ccf73..7319756 100644
+index d7ccf73..ad28764 100644
 --- a/src/main/java/dev/couchcraft/context/Couch.java
 +++ b/src/main/java/dev/couchcraft/context/Couch.java
-@@ -60,12 +60,27 @@ public final class Couch {
+@@ -23,6 +23,7 @@ import java.util.Set;
+ import java.util.UUID;
+ import java.util.WeakHashMap;
+ import java.util.concurrent.ConcurrentHashMap;
++import net.minecraft.client.KeyMapping;
+ import net.minecraft.client.Minecraft;
+ import net.minecraft.client.gui.screens.GenericMessageScreen;
+ import net.minecraft.client.gui.screens.Screen;
+@@ -58,14 +59,80 @@ public final class Couch {
+ 	private Couch() {
+ 	}
  
++	// ---------------------------------------------------------------- keyboard and mouse
++
++	/** Who has the keyboard and mouse; null means P1. */
++	private static @Nullable PlayerContext keyboardPlayer;
++	private static @Nullable PlayerContext pendingKeyboard;
++
++	public static PlayerContext keyboardPlayer() {
++		return keyboardPlayer != null ? keyboardPlayer : primary();
++	}
++
++	/** Moves the keyboard and mouse at the start of the next frame. Safe to call from any screen. */
++	public static void requestKeyboard(final PlayerContext context) {
++		pendingKeyboard = context;
++	}
++
++	/** Must be called in the resting state. */
++	private static void moveKeyboard(final Minecraft minecraft, final PlayerContext target) {
++		PlayerContext old = keyboardPlayer();
++		if (old == target || target.removed) {
++			return;
++		}
++
++		try (Scope ignored = enter(old)) {
++			// While it is still the real mouse, so the OS cursor is let go.
++			minecraft.mouseHandler.releaseMouse();
++			KeyMapping.releaseAll();
++		}
++
++		keyboardPlayer = target.primary ? null : target;
++		try (Scope ignored = enter(target)) {
++			minecraft.mouseHandler.setIgnoreFirstMove();
++			if (minecraft.level != null && minecraft.gui.screen() == null) {
++				minecraft.mouseHandler.grabMouse();
++			}
++		}
++
++		LOGGER.info("[Couchcraft] {} now has the keyboard and mouse", target.name);
++	}
++
++	/** Runs {@code action} as whoever has the keyboard and mouse. */
++	public static void asKeyboardPlayer(final Runnable action) {
++		if (!isSplit()) {
++			action.run();
++			return;
++		}
++
++		try (Scope ignored = enter(keyboardPlayer())) {
++			action.run();
++		}
++	}
++
  	// ---------------------------------------------------------------- lifecycle
  
 +	private static volatile int playerCount = 1;
@@ -56,7 +117,50 @@ index d7ccf73..7319756 100644
  		if (!ready()) {
  			if (!minecraft.isGameLoadFinished()) {
  				return;
-@@ -492,13 +507,17 @@ public final class Couch {
+@@ -86,6 +153,19 @@ public final class Couch {
+ 		}
+ 
+ 		processPendingJoins(minecraft);
++		if (pendingKeyboard != null) {
++			// P1 may only give it away while holding a controller.
++			if (pendingKeyboard.primary || primary().pad != null) {
++				moveKeyboard(minecraft, pendingKeyboard);
++			}
++
++			pendingKeyboard = null;
++		}
++
++		if (keyboardPlayer != null && primary().pad == null) {
++			moveKeyboard(minecraft, primary());
++		}
++
+ 		DevHarness.frame(minecraft);
+ 		Gamepads.poll();
+ 		handleControllerJoins(minecraft);
+@@ -206,7 +286,7 @@ public final class Couch {
+ 
+ 	private static @Nullable PlayerContext firstPadlessGuest() {
+ 		for (PlayerContext context : CONTEXTS) {
+-			if (!context.primary && context.pad == null) {
++			if (!context.primary && context.pad == null && context != keyboardPlayer) {
+ 				return context;
+ 			}
+ 		}
+@@ -468,7 +548,12 @@ public final class Couch {
+ 
+ 	/** Adds a guest who plays as {@code profile} at the start of the next frame. Safe to call from any screen. */
+ 	public static void requestAddGuest(final @Nullable Gamepad pad, final Profile profile) {
+-		PENDING_JOINS.add(new PendingJoin(pad, profile));
++		PENDING_JOINS.add(new PendingJoin(pad, profile, false));
++	}
++
++	/** Adds a guest who plays on the keyboard and mouse, while P1 stays on a controller. */
++	public static void requestAddKeyboardGuest(final Profile profile) {
++		PENDING_JOINS.add(new PendingJoin(null, profile, true));
+ 	}
+ 
+ 	/** Adds a guest with the first free profile (or a new one). For shortcuts and development tools. */
+@@ -492,37 +577,45 @@ public final class Couch {
  			attachPad(guest, pad);
  		}
  
@@ -74,8 +178,11 @@ index d7ccf73..7319756 100644
 +		guest.gui.setScreen(new GenericMessageScreen(Component.translatableWithFallback("couchcraft.joining", "%s is joining…", profile.name())));
  	}
  
- 	private record PendingJoin(@Nullable Gamepad pad, Profile profile) {
-@@ -508,14 +527,15 @@ public final class Couch {
+-	private record PendingJoin(@Nullable Gamepad pad, Profile profile) {
++	private record PendingJoin(@Nullable Gamepad pad, Profile profile, boolean keyboard) {
+ 	}
+ 
+ 	private static final List<PendingJoin> PENDING_JOINS = new ArrayList<>();
  	private static final Map<PlayerContext, Profile> PENDING_CONNECTS = new IdentityHashMap<>();
  
  	private static void processPendingJoins(final Minecraft minecraft) {
@@ -99,7 +206,18 @@ index d7ccf73..7319756 100644
  		}
  
  		if (!PENDING_JOINS.isEmpty()) {
-@@ -575,7 +595,8 @@ public final class Couch {
+ 			List<PendingJoin> joins = List.copyOf(PENDING_JOINS);
+ 			PENDING_JOINS.clear();
+ 			for (PendingJoin join : joins) {
+-				addGuest(minecraft, join.pad(), join.profile());
++				PlayerContext guest = addGuest(minecraft, join.pad(), join.profile());
++				if (guest != null && join.keyboard()) {
++					requestKeyboard(guest);
++				}
+ 			}
+ 		}
+ 	}
+@@ -575,7 +668,8 @@ public final class Couch {
  	/** Logs {@code guest} into the world as {@code profile}: the server saves them under the profile's fixed ID. */
  	private static void connectGuest(final Minecraft minecraft, final PlayerContext guest, final Profile profile) {
  		IntegratedServer server = minecraft.getSingleplayerServer();
@@ -109,11 +227,68 @@ index d7ccf73..7319756 100644
  			requestRemove(guest);
  			return;
  		}
+@@ -632,6 +726,10 @@ public final class Couch {
+ 			return;
+ 		}
+ 
++		if (keyboardPlayer == context) {
++			moveKeyboard(minecraft, primary());
++		}
++
+ 		LOGGER.info("[Couchcraft] {} left", context.name);
+ 		try (Scope ignored = enter(context)) {
+ 			if (context.connection != null && context.connection.isConnected()) {
 diff --git a/src/main/java/dev/couchcraft/gui/CouchScreen.java b/src/main/java/dev/couchcraft/gui/CouchScreen.java
-index e062834..fd7b663 100644
+index e062834..fe3313a 100644
 --- a/src/main/java/dev/couchcraft/gui/CouchScreen.java
 +++ b/src/main/java/dev/couchcraft/gui/CouchScreen.java
-@@ -105,6 +105,10 @@ public final class CouchScreen extends OptionsSubScreen {
+@@ -67,6 +67,16 @@ public final class CouchScreen extends OptionsSubScreen {
+ 			this.addPlayer(context);
+ 		}
+ 
++		if (Couch.canAddGuest(this.minecraft)) {
++			Button keyboardGuest = Button.builder(text("couchcraft.screen.add_keyboard", "Add keyboard player"), button -> this.minecraft.gui.setScreen(new ProfileSelectScreen(this, null, null, profile -> {
++				Couch.requestAddKeyboardGuest(profile);
++				this.minecraft.gui.setScreen(null);
++			}, () -> this.minecraft.gui.setScreen(this)))).width(150).build();
++			StringWidget hint = label(text("couchcraft.screen.add_keyboard_hint", "P1 must be on a controller"));
++			this.list.addSmall(hint, keyboardGuest);
++			this.refreshers.add(() -> keyboardGuest.active = Couch.primary().pad != null && Couch.keyboardPlayer().primary);
++		}
++
+ 		if (Couch.canAddGuest(this.minecraft)) {
+ 			this.list.addSmall(
+ 				label(text("couchcraft.screen.add_hint", "or START on a free pad")),
+@@ -83,12 +93,27 @@ public final class CouchScreen extends OptionsSubScreen {
+ 	private void addPlayer(final PlayerContext context) {
+ 		StringWidget name = label(playerLabel(context));
+ 		AbstractWidget right = context.primary
+-			? label(text("couchcraft.screen.keyboard", "+ Keyboard & mouse").withStyle(ChatFormatting.GRAY))
++			? label(text(Couch.keyboardPlayer() == context ? "couchcraft.screen.keyboard" : "couchcraft.screen.pad_only", Couch.keyboardPlayer() == context ? "+ Keyboard & mouse" : "Controller").withStyle(ChatFormatting.GRAY))
+ 			: Button.builder(text("couchcraft.screen.remove", "Remove %s", context.name), button -> {
+ 				Couch.requestRemove(context);
+ 				button.active = false;
+ 			}).width(150).build();
+ 		this.list.addSmall(name, right);
++		if (Couch.isSplit()) {
++			boolean has = Couch.keyboardPlayer() == context;
++			if (!has || !context.primary) {
++				PlayerContext target = has ? Couch.primary() : context;
++				Button keyboard = Button.builder(
++					has ? text("couchcraft.screen.keyboard_back", "Keyboard back to P1") : text("couchcraft.screen.keyboard_take", "Use keyboard & mouse"),
++					button -> {
++						Couch.requestKeyboard(target);
++						this.minecraft.gui.setScreen(null);
++					}
++				).width(150).build();
++				this.list.addSmall(label(Component.empty()), keyboard);
++				this.refreshers.add(() -> keyboard.active = target.primary || Couch.primary().pad != null);
++			}
++		}
+ 
+ 		List<PadChoice> choices = new ArrayList<>();
+ 		choices.add(new PadChoice(null));
+@@ -105,6 +130,10 @@ public final class CouchScreen extends OptionsSubScreen {
  			}
  		}).width(150).build();
  		this.list.addSmall(selector, vibrate);
@@ -124,7 +299,7 @@ index e062834..fd7b663 100644
  
  		this.refreshers.add(() -> {
  			name.setMessage(playerLabel(context));
-@@ -227,24 +231,13 @@ public final class CouchScreen extends OptionsSubScreen {
+@@ -227,24 +256,13 @@ public final class CouchScreen extends OptionsSubScreen {
  		CouchConfig config = CouchConfig.get();
  		this.list.addHeader(text("couchcraft.screen.settings", "Controller settings"));
  		this.list.addSmall(
@@ -152,6 +327,15 @@ index e062834..fd7b663 100644
  				value -> Math.round(value * 100.0) + "%"
  			),
  			new CouchSlider(
+@@ -285,6 +303,8 @@ public final class CouchScreen extends OptionsSubScreen {
+ 			for (PlayerContext context : Couch.contexts()) {
+ 				builder.append(context.slot).append(context.name).append(';');
+ 			}
++
++			builder.append(Couch.keyboardPlayer().slot);
+ 		}
+ 
+ 		builder.append('|');
 diff --git a/src/main/java/dev/couchcraft/gui/SensitivityWidget.java b/src/main/java/dev/couchcraft/gui/SensitivityWidget.java
 new file mode 100644
 index 0000000..28d24f5
@@ -209,7 +393,7 @@ index 7aec3cb..358de8d 100644
  		float forward = -stick[1];
  		if (left == 0.0F && forward == 0.0F) {
 diff --git a/src/main/java/dev/couchcraft/input/PadController.java b/src/main/java/dev/couchcraft/input/PadController.java
-index 9c1386e..e46fe7c 100644
+index 9c1386e..b1d8da2 100644
 --- a/src/main/java/dev/couchcraft/input/PadController.java
 +++ b/src/main/java/dev/couchcraft/input/PadController.java
 @@ -5,6 +5,7 @@ import com.mojang.blaze3d.platform.Window;
@@ -320,11 +504,8 @@ index 9c1386e..e46fe7c 100644
 +		if (pad.pressed(Gamepad.DPAD_DOWN)) {
 +			this.dropSince = now;
 +			this.droppedStack = false;
- 		}
- 
--		float scale = player.isScoping() ? 0.2F : 1.0F;
--		double yawDegrees = x * config.lookSpeedYaw * dt * scale;
--		double pitchDegrees = y * config.lookSpeedPitch * dt * scale * (config.invertLookY ? -1.0F : 1.0F);
++		}
++
 +		if (this.dropSince >= 0L) {
 +			if (!pad.held(Gamepad.DPAD_DOWN)) {
 +				if (!this.droppedStack) {
@@ -340,8 +521,11 @@ index 9c1386e..e46fe7c 100644
 +
 +		if (pad.pressed(Gamepad.BACK)) {
 +			this.backSince = now;
-+		}
-+
+ 		}
+ 
+-		float scale = player.isScoping() ? 0.2F : 1.0F;
+-		double yawDegrees = x * config.lookSpeedYaw * dt * scale;
+-		double pitchDegrees = y * config.lookSpeedPitch * dt * scale * (config.invertLookY ? -1.0F : 1.0F);
 +		if (this.backSince >= 0L) {
 +			if (pad.held(Gamepad.START)) {
 +				// BACK + START is the leave combo, not a view change.
@@ -400,6 +584,35 @@ index 9c1386e..e46fe7c 100644
  		for (Binding binding : Binding.values()) {
  			if (this.holding[binding.ordinal()]) {
  				binding.mapping(options).setDown(false);
+@@ -216,8 +293,8 @@ public final class PadController {
+ 		if (this.cursorScreen != screen) {
+ 			this.cursorScreen = screen;
+ 			this.hintFramesLeft = screen instanceof CursorHint ? 20 : 0;
+-			if (this.context.primary) {
+-				// P1's cursor is the real mouse; leave it where it is unless the pad is what they're using.
++			if (this.hasMouse()) {
++				// The keyboard player's cursor is the real mouse; leave it where it is unless the pad is what they're using.
+ 				this.cursorX = minecraft.mouseHandler.xpos() - originX;
+ 				this.cursorY = minecraft.mouseHandler.ypos() - originY;
+ 			} else {
+@@ -225,7 +302,7 @@ public final class PadController {
+ 				this.cursorY = screenHeight / 2.0;
+ 				this.moveCursor(minecraft, originX, originY, 0.0, 0.0);
+ 			}
+-		} else if (this.context.primary) {
++		} else if (this.hasMouse()) {
+ 			// The real mouse may have moved since last frame; follow it.
+ 			this.cursorX = minecraft.mouseHandler.xpos() - originX;
+ 			this.cursorY = minecraft.mouseHandler.ypos() - originY;
+@@ -234,7 +311,7 @@ public final class PadController {
+ 		if (this.hintFramesLeft > 0) {
+ 			this.hintFramesLeft--;
+ 			AbstractWidget target = ((CursorHint)screen).couchcraft$cursorTarget();
+-			boolean usingPad = !this.context.primary || Util.getNanos() - this.lastPadActivityNanos < 600_000_000L;
++			boolean usingPad = !this.hasMouse() || Util.getNanos() - this.lastPadActivityNanos < 600_000_000L;
+ 			if (target == null || !usingPad) {
+ 				this.hintFramesLeft = 0;
+ 			} else if (target.getWidth() > 0 && (target.getX() != 0 || target.getY() != 0)) {
 @@ -248,8 +325,8 @@ public final class PadController {
  		}
  
@@ -425,6 +638,40 @@ index 9c1386e..e46fe7c 100644
  		this.scrollAccumulator += -scroll * dt * 14.0;
  		while (Math.abs(this.scrollAccumulator) >= 1.0) {
  			double step = Math.signum(this.scrollAccumulator);
+@@ -297,14 +374,18 @@ public final class PadController {
+ 
+ 	private void moveCursor(final Minecraft minecraft, final double originX, final double originY, final double dx, final double dy) {
+ 		Window window = minecraft.getWindow();
+-		if (this.context.primary) {
+-			// The primary's cursor is the real OS cursor: warp it and let SDL report the motion.
++		if (this.hasMouse()) {
++			// The keyboard player's cursor is the real OS cursor: warp it and let SDL report the motion.
+ 			SDLMouse.SDL_WarpMouseInWindow(window.handle(), (float)(originX + this.cursorX), (float)(originY + this.cursorY));
+ 		} else {
+ 			minecraft.mouseHandler.onMove(window.handle(), this.cursorX, this.cursorY, dx, dy);
+ 		}
+ 	}
+ 
++	private boolean hasMouse() {
++		return this.context == Couch.keyboardPlayer();
++	}
++
+ 	/** Mirrors a pad button onto a mouse button, so dragging items and holding buttons behave like a real mouse. */
+ 	private void mirrorButton(final Minecraft minecraft, final Gamepad pad, final long handle, final int padButton, final int mouseButton, final int modifiers) {
+ 		if (pad.pressed(padButton) && this.heldMenuButton < 0) {
+diff --git a/src/main/java/dev/couchcraft/mixin/GuiMixin.java b/src/main/java/dev/couchcraft/mixin/GuiMixin.java
+index 682aac5..5b7d3e9 100644
+--- a/src/main/java/dev/couchcraft/mixin/GuiMixin.java
++++ b/src/main/java/dev/couchcraft/mixin/GuiMixin.java
+@@ -24,7 +24,7 @@ public abstract class GuiMixin {
+ 	)
+ 	private void couchcraft$overlay(final GuiGraphicsExtractor graphics, final Window window, final Operation<Void> original) {
+ 		CouchHud.extract(graphics);
+-		if (!Couch.isGuestActive()) {
++		if (Couch.current() == null || Couch.current() == Couch.keyboardPlayer()) {
+ 			original.call(graphics, window);
+ 		}
+ 	}
 diff --git a/src/main/java/dev/couchcraft/mixin/IntegratedServerMixin.java b/src/main/java/dev/couchcraft/mixin/IntegratedServerMixin.java
 index 49f1d33..bca0951 100644
 --- a/src/main/java/dev/couchcraft/mixin/IntegratedServerMixin.java
@@ -461,6 +708,53 @@ index 49f1d33..bca0951 100644
  	@Inject(method = "getProfilePermissions", at = @At("HEAD"), cancellable = true)
  	private void couchcraft$guestsAreFamily(final NameAndId nameAndId, final CallbackInfoReturnable<LevelBasedPermissionSet> cir) {
  		if (CouchConfig.get().guestsInheritCheats
+diff --git a/src/main/java/dev/couchcraft/mixin/KeyMappingMixin.java b/src/main/java/dev/couchcraft/mixin/KeyMappingMixin.java
+new file mode 100644
+index 0000000..51e9841
+--- /dev/null
++++ b/src/main/java/dev/couchcraft/mixin/KeyMappingMixin.java
+@@ -0,0 +1,19 @@
++package dev.couchcraft.mixin;
++
++import dev.couchcraft.context.Couch;
++import net.minecraft.client.KeyMapping;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++/** Re-reading the physical keyboard must only press keys for the player who has it. */
++@Mixin(KeyMapping.class)
++public abstract class KeyMappingMixin {
++	@Inject(method = "setAll", at = @At("HEAD"), cancellable = true)
++	private static void couchcraft$onlyTheKeyboardPlayer(final CallbackInfo ci) {
++		if (Couch.current() != null && Couch.current() != Couch.keyboardPlayer()) {
++			ci.cancel();
++		}
++	}
++}
+diff --git a/src/main/java/dev/couchcraft/mixin/MouseHandlerMixin.java b/src/main/java/dev/couchcraft/mixin/MouseHandlerMixin.java
+index 13f5cb4..cb0863f 100644
+--- a/src/main/java/dev/couchcraft/mixin/MouseHandlerMixin.java
++++ b/src/main/java/dev/couchcraft/mixin/MouseHandlerMixin.java
+@@ -18,7 +18,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+ /**
+  * Two kinds of mouse handler exist on the couch:
+  * <ul>
+- *   <li>the real one (P1), whose position is in window coordinates and is remapped into P1's viewport;</li>
++ *   <li>the real one (whoever has the keyboard, usually P1), whose position is in window coordinates and is remapped into P1's viewport;</li>
+  *   <li>guests' virtual ones, driven by their controller cursor in viewport coordinates, which must never touch the OS cursor.</li>
+  * </ul>
+  */
+@@ -31,7 +31,7 @@ public abstract class MouseHandlerMixin {
+ 	private double ypos;
+ 
+ 	private boolean couchcraft$isReal() {
+-		return !Couch.ready() || Couch.primary().mouseHandler == (Object)this;
++		return !Couch.ready() || Couch.keyboardPlayer().mouseHandler == (Object)this;
+ 	}
+ 
+ 	@Inject(method = "getScaledXPos(Lcom/mojang/blaze3d/platform/Window;)D", at = @At("HEAD"), cancellable = true)
 diff --git a/src/main/java/dev/couchcraft/mixin/OptionsMixin.java b/src/main/java/dev/couchcraft/mixin/OptionsMixin.java
 new file mode 100644
 index 0000000..ed406f9
@@ -526,6 +820,27 @@ index 724effe..2ccdfab 100644
 +		}
  	}
  }
+diff --git a/src/main/java/dev/couchcraft/mixin/SDLEventHandlerMixin.java b/src/main/java/dev/couchcraft/mixin/SDLEventHandlerMixin.java
+index f6c2416..f72be56 100644
+--- a/src/main/java/dev/couchcraft/mixin/SDLEventHandlerMixin.java
++++ b/src/main/java/dev/couchcraft/mixin/SDLEventHandlerMixin.java
+@@ -8,7 +8,7 @@ import org.lwjgl.sdl.SDL_Event;
+ import org.spongepowered.asm.mixin.Mixin;
+ 
+ /**
+- * Keyboard and mouse belong to P1: their events are handled inside P1's scope, so menus see P1's viewport.
++ * Keyboard and mouse events are handled inside their player's scope (P1 unless moved), so menus see that viewport.
+  * Window events (resize, focus, quit) are left alone and keep acting on the real window.
+  */
+ @Mixin(SDLEventHandler.class)
+@@ -25,6 +25,6 @@ public abstract class SDLEventHandlerMixin {
+ 		}
+ 	)
+ 	private void couchcraft$asPrimary(final SDL_Event event, final Operation<Void> original) {
+-		Couch.asPrimary(() -> original.call(event));
++		Couch.asKeyboardPlayer(() -> original.call(event));
+ 	}
+ }
 diff --git a/src/main/java/dev/couchcraft/mixin/SereneSeasonsMixin.java b/src/main/java/dev/couchcraft/mixin/SereneSeasonsMixin.java
 new file mode 100644
 index 0000000..8b881c6
@@ -557,6 +872,28 @@ index 0000000..8b881c6
 +		return level != null ? level : Couch.hostLevel();
 +	}
 +}
+diff --git a/src/main/java/dev/couchcraft/mixin/TextInputManagerMixin.java b/src/main/java/dev/couchcraft/mixin/TextInputManagerMixin.java
+index 855d35b..5dce5e4 100644
+--- a/src/main/java/dev/couchcraft/mixin/TextInputManagerMixin.java
++++ b/src/main/java/dev/couchcraft/mixin/TextInputManagerMixin.java
+@@ -7,7 +7,7 @@ import org.spongepowered.asm.mixin.injection.At;
+ import org.spongepowered.asm.mixin.injection.Inject;
+ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+ 
+-/** The OS text-input (IME) session belongs to the keyboard, which belongs to P1. Guests' text fields must not steal it. */
++/** The OS text-input (IME) session belongs to the keyboard player. Other players' text fields must not steal it. */
+ @Mixin(TextInputManager.class)
+ public abstract class TextInputManagerMixin {
+ 	@Inject(
+@@ -16,7 +16,7 @@ public abstract class TextInputManagerMixin {
+ 		cancellable = true
+ 	)
+ 	private void couchcraft$keyboardIsP1s(final CallbackInfo ci) {
+-		if (Couch.isGuestActive()) {
++		if (Couch.current() != null && Couch.current() != Couch.keyboardPlayer()) {
+ 			ci.cancel();
+ 		}
+ 	}
 diff --git a/src/main/java/dev/couchcraft/profile/Profile.java b/src/main/java/dev/couchcraft/profile/Profile.java
 index 33c827c..78c2420 100644
 --- a/src/main/java/dev/couchcraft/profile/Profile.java
@@ -613,14 +950,28 @@ index 7b2dcd9..ef8b933 100644
  			array.add(json);
  		}
  
+diff --git a/src/main/java/dev/couchcraft/render/CouchHud.java b/src/main/java/dev/couchcraft/render/CouchHud.java
+index 8ffe14f..862019f 100644
+--- a/src/main/java/dev/couchcraft/render/CouchHud.java
++++ b/src/main/java/dev/couchcraft/render/CouchHud.java
+@@ -66,7 +66,7 @@ public final class CouchHud {
+ 			}
+ 		}
+ 
+-		if (!context.primary && minecraft.gui.screen() != null && context.controller.hasCursor()) {
++		if (context != Couch.keyboardPlayer() && minecraft.gui.screen() != null && context.controller.hasCursor()) {
+ 			int x = (int)context.controller.cursorGuiX(minecraft.getWindow());
+ 			int y = (int)context.controller.cursorGuiY(minecraft.getWindow());
+ 			drawCursor(graphics, x, y, context.color());
 diff --git a/src/main/resources/couchcraft.mixins.json b/src/main/resources/couchcraft.mixins.json
-index 7c76681..78cbba4 100644
+index 7c76681..fbd328d 100644
 --- a/src/main/resources/couchcraft.mixins.json
 +++ b/src/main/resources/couchcraft.mixins.json
-@@ -13,7 +13,9 @@
+@@ -13,7 +13,10 @@
  		"LevelExtractorMixin",
  		"MinecraftMixin",
  		"MouseHandlerMixin",
++    "KeyMappingMixin",
 +		"OptionsMixin",
  		"PauseScreenMixin",
 +		"SereneSeasonsMixin",
