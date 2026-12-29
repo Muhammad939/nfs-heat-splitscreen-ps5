@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Blackout</title>
+<meta name="claude:search" content="A rough playable night-time police chase game for phones. Drive a getaway car that is only seen when it makes noise, or play the hunter who reads the sound pings and sends police, roadblocks, spike strips and a helicopter. Top-down, dark, touch controls.">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; overflow: hidden; background: #05070c; color: #dfe7f5; font: 15px/1.45 system-ui, sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; display: block; }
+  .panel { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; text-align: center; background: rgba(5,7,12,.93); overflow-y: auto; }
+  .panel[hidden], .bar[hidden], button[hidden] { display: none; }
+  h1 { font-size: 46px; letter-spacing: 8px; color: #fff; text-shadow: 0 0 24px #3b7bff; }
+  p { max-width: 340px; color: #a8b4cc; }
+  button { font: inherit; font-weight: 700; color: #fff; background: #1b2a4a; border: 1px solid #3b5a9a; border-radius: 12px; padding: 14px 18px; cursor: pointer; }
+  .panel button { width: min(320px, 100%); }
+  .panel button small { display: block; font-weight: 400; color: #a8b4cc; }
+  .bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 8px; padding: 12px; justify-content: center; }
+  .bar button { flex: 1; max-width: 140px; min-height: 58px; padding: 8px; background: rgba(27,42,74,.9); touch-action: none; }
+  .bar button.on { background: #3b6fe0; }
+  .bar button:disabled { opacity: .4; }
+  #nitro { max-width: 200px; margin-left: auto; background: rgba(120,40,20,.9); }
+  #nitro.on { background: #e0622b; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div class="bar" id="driveBar" hidden><button id="nitro">NITRO</button></div>
+<div class="bar" id="huntBar" hidden>
+  <button id="tCop" class="on">Send cops</button>
+  <button id="tBlock">Roadblock</button>
+  <button id="tSpike">Spikes</button>
+  <button id="tHeli">Chopper</button>
+</div>
+
+<div class="panel" id="menu">
+  <h1>BLACKOUT</h1>
+  <p>The city has no power. The police can't see the getaway car, only hear it.</p>
+  <button id="goDrive">Be the driver<small>Reach the green safehouse before dawn</small></button>
+  <button id="goHunt">Be the hunter<small>Catch a computer driver by ear</small></button>
+  <p>Rough prototype, one player against the computer.</p>
+</div>
+
+<div class="panel" id="help" hidden>
+  <h1 id="helpTitle" style="font-size:28px;letter-spacing:3px"></h1>
+  <p id="helpText"></p>
+  <button id="start">Start</button>
+</div>
+
+<div class="panel" id="end" hidden>
+  <h1 id="endTitle" style="font-size:34px;letter-spacing:3px"></h1>
+  <p id="endText"></p>
+  <button id="again">Play again</button>
+  <button id="swap">Swap sides</button>
+</div>
+
+<script>
+'use strict';
+const S = 170, ROAD = 62, COLS = 7, ROWS = 10;
+const W = (COLS - 1) * S, H = (ROWS - 1) * S;
+const TIME = 75;
+const $ = id => document.getElementById(id);
+const cv = $('c'), g = cv.getContext('2d');
+const dark = document.createElement('canvas'), dg = dark.getContext('2d');
+let vw = 0, vh = 0, dpr = 1;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  vw = innerWidth; vh = innerHeight;
+  for (const c of [cv, dark]) { c.width = vw * dpr; c.height = vh * dpr; }
+}
+addEventListener('resize', resize); resize();
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const rnd = (a, b) => a + Math.random() * (b - a);
+const nodeXY = (i, j) => ({ x: i * S, y: j * S });
+const nearestNode = p => [clamp(Math.round(p.x / S), 0, COLS - 1), clamp(Math.round(p.y / S), 0, ROWS - 1)];
+const edgeKey = (a, b) => [a.join(), b.join()].sort().join('|');
+
+function onRoad(x, y) {
+  const h = ROAD / 2 - 9;
+  if (x < -h || y < -h || x > W + h || y > H + h) return false;
+  return Math.abs(x - Math.round(x / S) * S) <= h || Math.abs(y - Math.round(y / S) * S) <= h;
+}
+
+// Breadth-first route over intersections; returns a list of points.
+function route(from, to, blocked) {
+  const a = nearestNode(from), b = nearestNode(to);
+  const prev = new Map([[a.join(), null]]), q = [a];
+  while (q.length) {
+    const n = q.shift();
+    if (n[0] === b[0] && n[1] === b[1]) break;
+    const next = [[n[0]+1,n[1]], [n[0]-1,n[1]], [n[0],n[1]+1], [n[0],n[1]-1]];
+    next.sort(() => Math.random() - .5);
+    for (const m of next) {
+      if (m[0] < 0 || m[1] < 0 || m[0] >= COLS || m[1] >= ROWS) continue;
+      if (prev.has(m.join()) || (blocked && blocked.has(edgeKey(n, m)))) continue;
+      prev.set(m.join(), n); q.push(m);
+    }
+  }
+  if (!prev.has(b.join())) return [];
+  const path = [];
+  for (let n = b; n; n = prev.get(n.join())) path.unshift(nodeXY(...n));
+  return path;
+}
+
+// Move a car toward a route without leaving the road: get to the start node first
+// unless the car is already on the first leg.
+function trimPath(car, path) {
+  if (path.length > 1) {
+    const [p, n] = path;
+    const onLeg = (Math.abs(p.x - n.x) < 1 && Math.abs(car.x - p.x) < 2 && (car.y - p.y) * (n.y - p.y) >= 0) ||
+                  (Math.abs(p.y - n.y) < 1 && Math.abs(car.y - p.y) < 2 && (car.x - p.x) * (n.x - p.x) >= 0);
+    if (onLeg) path.shift();
+  }
+  return path;
+}
+
+function follow(car, speed, dt) {
+  let step = speed * dt;
+  while (step > 0 && car.path.length) {
+    const t = car.path[0], d = dist(car, t);
+    if (d <= step) { car.x = t.x; car.y = t.y; step -= d; car.path.shift(); continue; }
+    car.a = Math.atan2(t.y - car.y, t.x - car.x);
+    car.x += Math.cos(car.a) * step; car.y += Math.sin(car.a) * step;
+    step = 0;
+  }
+}
+
+/* ---------- state ---------- */
+let G = null, role = 'drive', tool = 'cop';
+const input = { x: 0, y: 0, nitro: false, keys: {}, stick: null };
+
+function newGame(r) {
+  role = r;
+  const exitI = Math.floor(rnd(0, COLS));
+  const driver = { x: Math.round(rnd(1, COLS - 2)) * S, y: H, a: -Math.PI / 2, vx: 0, vy: 0, path: [], slow: 0, stun: 0, fuel: 1 };
+  // The computer driver is slippery, so the player hunter gets two extra cars.
+  const starts = [[0, 2], [COLS - 1, 3], [3, 1]].concat(role === 'hunt' ? [[0, 6], [COLS - 1, 6]] : []);
+  const cops = starts.map(([i, j]) => ({ ...nodeXY(i, j), a: 0, path: [], target: null, chase: 0, ordered: 0 }));
+  G = {
+    t: TIME, over: false, driver, cops, exit: nodeXY(exitI, 0),
+    pings: [], lastHeard: null, pingCd: 0, noise: 0, hp: role === 'hunt' ? 2 : 3, grace: 0, blocks: [], spikes: [],
+    heli: null, heliCd: 14, trapCd: 6, cd: { block: 0, spike: 0, heli: 0 },
+    seen: false, msg: '', msgT: 0, clock: 0, aiT: 0, aiMode: 'fast', aiModeT: 0,
+  };
+}
+
+function say(m, t = 2) { G.msg = m; G.msgT = t; }
+
+let actx = null;
+function beep(freq, dur, vol = .08) {
+  if (!actx) return;
+  const o = actx.createOscillator(), v = actx.createGain();
+  o.frequency.value = freq; v.gain.value = vol;
+  v.gain.exponentialRampToValueAtTime(.001, actx.currentTime + dur);
+  o.connect(v); v.connect(actx.destination); o.start(); o.stop(actx.currentTime + dur);
+}
+
+function emit(x, y, loud) {
+  // Quieter sounds give a vaguer position.
+  const err = (1 - loud) * 90;
+  const p = { x: x + rnd(-err, err), y: y + rnd(-err, err), age: 0, loud };
+  G.pings.push(p);
+  G.lastHeard = { x: p.x, y: p.y, age: 0 };
+  if (role === 'hunt') beep(300 + loud * 500, .15);
+}
+
+/* ---------- traps ---------- */
+function edgeAt(p) {
+  const onH = Math.abs(p.y - Math.round(p.y / S) * S), onV = Math.abs(p.x - Math.round(p.x / S) * S);
+  if (onH <= onV) {
+    const j = clamp(Math.round(p.y / S), 0, ROWS - 1), i = clamp(Math.floor(p.x / S), 0, COLS - 2);
+    return { a: [i, j], b: [i + 1, j], x: (i + .5) * S, y: j * S, vert: false };
+  }
+  const i = clamp(Math.round(p.x / S), 0, COLS - 1), j = clamp(Math.floor(p.y / S), 0, ROWS - 2);
+  return { a: [i, j], b: [i, j + 1], x: i * S, y: (j + .5) * S, vert: true };
+}
+
+function placeTrap(kind, p) {
+  const e = edgeAt(p);
+  if (dist(e, G.driver) < 80) return false;
+  if (kind === 'block') {
+    G.blocks.push({ ...e, key: edgeKey(e.a, e.b), life: 14 });
+    // Never wall the safehouse off completely.
+    if (!route(G.driver, G.exit, blockedSet()).length) { G.blocks.pop(); return false; }
+    for (const c of G.cops) c.path = [];
+  } else G.spikes.push({ ...e, life: 18 });
+  return true;
+}
+const blockedSet = () => new Set(G.blocks.map(b => b.key));
+
+/* ---------- update ---------- */
+function driverInput() {
+  const k = input.keys;
+  let x = (k.ArrowRight || k.d ? 1 : 0) - (k.ArrowLeft || k.a ? 1 : 0);
+  let y = (k.ArrowDown || k.s ? 1 : 0) - (k.ArrowUp || k.w ? 1 : 0);
+  if (!x && !y) { x = input.x; y = input.y; }
+  const m = Math.hypot(x, y);
+  if (m > 1) { x /= m; y /= m; }
+  if (k.Shift && m) { x *= .4; y *= .4; }
+  return { x, y, nitro: input.nitro || !!k[' '] };
+}
+
+function moveDriver(dt) {
+  const d = G.driver, inp = driverInput();
+  const mag = Math.hypot(inp.x, inp.y);
+  const nitro = inp.nitro && mag > .2 && d.fuel > 0;
+  d.fuel = clamp(d.fuel + (nitro ? -.4 : .07) * dt, 0, 1);
+  let top = 190 * mag * (nitro ? 1.65 : 1);
+  if (d.slow > 0) top *= .4;
+  if (d.stun > 0) top = 0;
+  const turn = mag ? Math.abs(Math.atan2(Math.sin(Math.atan2(inp.y, inp.x) - d.a), Math.cos(Math.atan2(inp.y, inp.x) - d.a))) : 0;
+  const k = 1 - Math.exp(-6 * dt);
+  d.vx += ((mag ? inp.x / mag * top : 0) - d.vx) * k;
+  d.vy += ((mag ? inp.y / mag * top : 0) - d.vy) * k;
+
+  let nx = d.x + d.vx * dt, ny = d.y + d.vy * dt;
+  // Cornering help: slide toward the lane you are steering into.
+  if (!onRoad(nx, ny)) {
+    const horiz = Math.abs(d.vx) > Math.abs(d.vy);
+    if (onRoad(nx, d.y) && horiz) ny = d.y;
+    else if (onRoad(d.x, ny) && !horiz) nx = d.x;
+    else {
+      const rx = Math.round(d.x / S) * S, ry = Math.round(d.y / S) * S;
+      nx = d.x; ny = d.y;
+      if (horiz && Math.abs(d.y - ry) < 55) ny = d.y + Math.sign(ry - d.y) * Math.min(Math.abs(ry - d.y), 190 * dt);
+      else if (!horiz && Math.abs(d.x - rx) < 55) nx = d.x + Math.sign(rx - d.x) * Math.min(Math.abs(rx - d.x), 190 * dt);
+      else if (onRoad(d.x + d.vx * dt, d.y)) nx = d.x + d.vx * dt;
+      else if (onRoad(d.x, d.y + d.vy * dt)) ny = d.y + d.vy * dt;
+    }
+    if (!onRoad(nx, ny)) { nx = d.x; ny = d.y; }
+  }
+  const speed = Math.hypot(nx - d.x, ny - d.y) / Math.max(dt, .001);
+  d.x = nx; d.y = ny;
+  if (speed > 8) d.a = Math.atan2(d.vy, d.vx);
+
+  let noise = speed < 95 ? 0 : clamp((speed - 95) / 220, 0, 1) * .7;
+  if (nitro) noise = 1;
+  if (turn > 1.1 && speed > 130) noise = Math.max(noise, .85); // tyre screech
+  return noise;
+}
+
+// Computer driver used in hunter mode.
+function moveAI(dt) {
+  const d = G.driver;
+  G.aiT -= dt; G.aiModeT -= dt;
+  if (G.aiT <= 0 || !d.path.length) {
+    G.aiT = 1.5;
+    const avoid = blockedSet();
+    for (const c of G.cops) {
+      const e = edgeAt(c);
+      if (dist(c, d) < 330 && dist(c, d) > 90 && Math.random() < .7) avoid.add(edgeKey(e.a, e.b));
+    }
+    let path = route(d, G.exit, avoid);
+    if (!path.length) path = route(d, G.exit, blockedSet());
+    // Wander now and then so the path is not predictable.
+    if (Math.random() < .25 && dist(d, G.exit) > 500) {
+      const via = nodeXY(Math.floor(rnd(0, COLS)), clamp(Math.round(d.y / S) - 1, 0, ROWS - 1));
+      const p = route(d, via, blockedSet());
+      if (p.length) path = p;
+    }
+    d.path = trimPath(d, path);
+  }
+  if (G.aiModeT <= 0) {
+    const r = Math.random();
+    G.aiMode = r < .4 ? 'quiet' : r < .82 ? 'fast' : 'nitro';
+    G.aiModeT = rnd(2, 5);
+  }
+  const hunted = G.cops.some(c => c.chase > 0);
+  const mode = hunted ? (d.fuel > .1 ? 'nitro' : 'fast') : G.aiMode;
+  let speed = mode === 'quiet' ? 90 : mode === 'fast' ? 165 : 290;
+  d.fuel = clamp(d.fuel + (mode === 'nitro' ? -.4 : .07) * dt, 0, 1);
+  if (d.slow > 0) speed *= .4;
+  if (d.stun > 0) speed = 0;
+  const before = d.a;
+  follow(d, speed, dt);
+  let noise = speed < 95 ? 0 : mode === 'nitro' ? 1 : .35;
+  if (Math.abs(before - d.a) > 1 && speed > 130) noise = .85;
+  return noise;
+}
+
+function moveCops(dt) {
+  const d = G.driver, blocked = blockedSet();
+  let seen = !!(G.heli && dist(G.heli, d) < G.heli.r);
+  for (const c of G.cops) {
+    const sight = !(c.stun > 0) && dist(c, d) < 125 && (Math.abs(c.x - d.x) < ROAD / 2 || Math.abs(c.y - d.y) < ROAD / 2 || dist(c, d) < 60);
+    if (sight) { c.chase = 2; seen = true; }
+    else c.chase = Math.max(0, c.chase - dt);
+    c.ordered = Math.max(0, c.ordered - dt);
+  }
+  if (seen) G.lastHeard = { x: d.x, y: d.y, age: 0 };
+
+  G.cops.forEach((c, i) => {
+    if (c.stun > 0) { c.stun -= dt; c.chase = 0; c.path = []; return; }
+    let goal = null, speed = 112;
+    if (c.chase > 0) { goal = d; speed = role === 'hunt' ? 200 : 165; }
+    else if (seen) { goal = d; speed = role === 'hunt' ? 190 : 145; }
+    else if (role === 'drive' && G.lastHeard && G.lastHeard.age < 6) {
+      // Two cops go straight for the sound, two try to cut off the way to the exit.
+      goal = i < 2 ? G.lastHeard : { x: (G.lastHeard.x + G.exit.x) / 2, y: (G.lastHeard.y + G.exit.y) / 2 };
+      speed = 135;
+    } else if (c.target) { goal = c.target; speed = role === 'hunt' ? 190 : 112; }
+
+    c.repath = (c.repath || 0) - dt;
+    if (goal && c.chase > 0 && (Math.abs(c.x - d.x) < 2 && Math.abs(c.x - Math.round(c.x / S) * S) < 2 && Math.abs(d.x - c.x) < 24 ||
+        Math.abs(c.y - Math.round(c.y / S) * S) < 2 && Math.abs(d.y - c.y) < 24)) {
+      // Same street: drive straight at the car.
+      const vert = Math.abs(c.x - Math.round(c.x / S) * S) < 2 && Math.abs(d.x - c.x) < 24;
+      c.path = [vert ? { x: c.x, y: d.y } : { x: d.x, y: c.y }];
+    } else if (goal && (c.repath <= 0 || !c.path.length)) {
+      c.repath = .6;
+      c.path = trimPath(c, route(c, goal, blocked));
+    } else if (!goal && !c.path.length && role === 'drive') {
+      c.path = trimPath(c, route(c, nodeXY(Math.floor(rnd(0, COLS)), Math.floor(rnd(0, ROWS - 1))), blocked));
+    }
+    follow(c, speed, dt);
+    if (c.target && dist(c, c.target) < S * .6 && !c.ordered) c.target = null;
+    if (dist(c, d) < 24 && G.grace <= 0) {
+      // A ram damages the getaway car and knocks that police car out for a while.
+      G.hp--; G.grace = 2; c.stun = 4; c.chase = 0; d.slow = Math.max(d.slow, .5);
+      emit(d.x, d.y, 1); say('RAMMED', 1.2); beep(110, .35, .14);
+    }
+  });
+  G.seen = seen;
+}
+
+// Computer hunter: traps and helicopter, used in driver mode.
+function aiHunter(dt) {
+  G.trapCd -= dt; G.heliCd -= dt;
+  const h = G.lastHeard;
+  if (!h || h.age > 3) return;
+  if (G.trapCd <= 0) {
+    const ahead = { x: clamp(h.x + (G.exit.x - h.x) * .3, 0, W), y: clamp(h.y + (G.exit.y - h.y) * .3, 0, H) };
+    if (placeTrap(Math.random() < .5 ? 'block' : 'spike', ahead)) { G.trapCd = 11; say('They are setting a trap ahead', 1.8); }
+  }
+  if (G.heliCd <= 0) {
+    G.heli = { x: h.x + rnd(-120, 120), y: h.y + rnd(-120, 120), r: 115, life: 6 };
+    G.heliCd = 17; say('Chopper overhead', 1.8);
+  }
+}
+
+function update(dt) {
+  if (G.over) return;
+  const d = G.driver;
+  G.t -= dt; G.clock += dt; G.grace -= dt; G.msgT -= dt;
+  d.slow = Math.max(0, d.slow - dt); d.stun = Math.max(0, d.stun - dt);
+  for (const k in G.cd) G.cd[k] = Math.max(0, G.cd[k] - dt);
+
+  G.noise = role === 'drive' ? moveDriver(dt) : moveAI(dt);
+  G.pingCd -= dt;
+  if (G.noise > .08 && G.pingCd <= 0) { emit(d.x, d.y, G.noise); G.pingCd = 1.5 - G.noise; }
+  if (G.lastHeard) G.lastHeard.age += dt;
+  for (const p of G.pings) p.age += dt;
+  G.pings = G.pings.filter(p => p.age < 3);
+
+  for (const b of G.blocks) {
+    b.life -= dt;
+    const hit = b.vert ? Math.abs(d.x - b.x) < ROAD / 2 && Math.abs(d.y - b.y) < 16
+                       : Math.abs(d.y - b.y) < ROAD / 2 && Math.abs(d.x - b.x) < 16;
+    if (hit) {
+      // Crash through: it costs you time and makes a lot of noise.
+      b.life = 0; d.stun = .9; d.vx = d.vy = 0; emit(d.x, d.y, 1); say('CRASH', 1.2); beep(90, .4, .15);
+    }
+  }
+  G.blocks = G.blocks.filter(b => b.life > 0);
+  for (const s of G.spikes) {
+    s.life -= dt;
+    if (dist(s, d) < 28) { s.life = 0; d.slow = 3.5; emit(d.x, d.y, 1); say('SPIKES', 1.2); beep(140, .3, .12); }
+  }
+  G.spikes = G.spikes.filter(s => s.life > 0);
+  if (G.heli) { G.heli.life -= dt; if (G.heli.life <= 0) G.heli = null; }
+
+  moveCops(dt);
+  if (role === 'drive') aiHunter(dt);
+
+  if (G.hp <= 0) finish(false, 'Three rams wrecked the getaway car.');
+  else if (dist(d, G.exit) < 34) finish(true, 'The car reached the safehouse.');
+  else if (G.t <= 0) finish(false, 'The sun came up and the car was still on the street.');
+}
+
+function finish(driverWon, why) {
+  G.over = true; G.driverWon = driverWon;
+  const youWon = driverWon === (role === 'drive');
+  $('endTitle').textContent = youWon ? (role === 'drive' ? 'ESCAPED' : 'BUSTED') : (role === 'drive' ? 'BUSTED' : 'THEY GOT AWAY');
+  $('endText').textContent = why + ' ' + Math.round(TIME - Math.max(0, G.t)) + ' seconds.';
+  $('end').hidden = false; $('driveBar').hidden = true; $('huntBar').hidden = true;
+  input.nitro = false; input.stick = null; input.x = input.y = 0;
+  beep(youWon ? 660 : 160, .6, .1);
+}
+
+/* ---------- drawing ---------- */
+let cam = { x: 0, y: 0, z: 1 };
+function setCam() {
+  if (role === 'hunt') {
+    const z = Math.min((vw - 16) / (W + ROAD), (vh - 190) / (H + ROAD));
+    cam = { z, x: W / 2 - vw / 2 / z, y: H / 2 - (70 + (vh - 190) / 2) / z };
+  } else {
+    const z = clamp(Math.min(vw, vh) / 420, .75, 1.6);
+    cam = { z, x: G.driver.x - vw / 2 / z, y: G.driver.y - vh * .55 / z };
+  }
+}
+const sx = x => (x - cam.x) * cam.z, sy = y => (y - cam.y) * cam.z;
+
+function car(c, body, police) {
+  g.save(); g.translate(c.x, c.y); g.rotate(c.a);
+  g.fillStyle = body; g.fillRect(-15, -9, 30, 18);
+  g.fillStyle = '#0a0f1a'; g.fillRect(1, -7, 7, 14);
+  if (police) {
+    const f = Math.floor(G.clock * 6) % 2;
+    g.fillStyle = f ? '#ff2b3a' : '#2b6bff'; g.fillRect(-5, -9, 5, 9);
+    g.fillStyle = f ? '#2b6bff' : '#ff2b3a'; g.fillRect(-5, 0, 5, 9);
+  }
+  g.restore();
+}
+
+function hole(x, y, r, strength) {
+  const gr = dg.createRadialGradient(x, y, r * .3, x, y, r);
+  gr.addColorStop(0, `rgba(0,0,0,${strength})`); gr.addColorStop(1, 'rgba(0,0,0,0)');
+  dg.fillStyle = gr; dg.beginPath(); dg.arc(x, y, r, 0, 7); dg.fill();
+}
+
+function draw() {
+  setCam();
+  const d = G.driver, z = cam.z;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.fillStyle = '#10151f'; g.fillRect(0, 0, vw, vh);
+  g.save(); g.scale(z, z); g.translate(-cam.x, -cam.y);
+  g.fillStyle = '#343c4c';
+  for (let i = 0; i < COLS; i++) g.fillRect(i * S - ROAD / 2, -ROAD / 2, ROAD, H + ROAD);
+  for (let j = 0; j < ROWS; j++) g.fillRect(-ROAD / 2, j * S - ROAD / 2, W + ROAD, ROAD);
+  g.fillStyle = '#1a2130';
+  for (let i = 0; i < COLS - 1; i++) for (let j = 0; j < ROWS - 1; j++) g.fillRect(i * S + ROAD / 2 + 8, j * S + ROAD / 2 + 8, S - ROAD - 16, S - ROAD - 16);
+  g.fillStyle = '#2ee67a'; g.globalAlpha = .7 + .3 * Math.sin(G.clock * 4);
+  g.fillRect(G.exit.x - 24, G.exit.y - 24, 48, 48); g.globalAlpha = 1;
+  for (const s of G.spikes) {
+    g.fillStyle = '#ffd23f';
+    for (let k = -3; k <= 3; k++) {
+      const x = s.x + (s.vert ? k * 8 : 0), y = s.y + (s.vert ? 0 : k * 8);
+      g.beginPath(); g.moveTo(x - 4, y + 4); g.lineTo(x, y - 5); g.lineTo(x + 4, y + 4); g.fill();
+    }
+  }
+  for (const b of G.blocks) {
+    g.fillStyle = '#ff7a1a';
+    if (b.vert) g.fillRect(b.x - ROAD / 2, b.y - 7, ROAD, 14); else g.fillRect(b.x - 7, b.y - ROAD / 2, 14, ROAD);
+  }
+  for (const c of G.cops) car(c, '#e8edf7', true);
+  if (role === 'drive' || G.seen) car(d, '#ff4d6d');
+  g.restore();
+
+  // Darkness.
+  dg.setTransform(dpr, 0, 0, dpr, 0, 0);
+  dg.globalCompositeOperation = 'source-over';
+  dg.clearRect(0, 0, vw, vh);
+  dg.fillStyle = role === 'drive' ? 'rgba(2,4,9,.95)' : 'rgba(2,4,9,.72)';
+  dg.fillRect(0, 0, vw, vh);
+  dg.globalCompositeOperation = 'destination-out';
+  if (role === 'drive') {
+    hole(sx(d.x), sy(d.y), 130 * z, 1);
+    hole(sx(d.x + Math.cos(d.a) * 110), sy(d.y + Math.sin(d.a) * 110), 120 * z, .85);
+  } else if (G.seen) hole(sx(d.x), sy(d.y), 90, 1);
+  for (const c of G.cops) hole(sx(c.x), sy(c.y), Math.max(125 * z, 26), .9);
+  hole(sx(G.exit.x), sy(G.exit.y), Math.max(80 * z, 26), .9);
+  if (G.heli) hole(sx(G.heli.x), sy(G.heli.y), G.heli.r * z, 1);
+  g.drawImage(dark, 0, 0, vw, vh);
+
+  // Sound pings.
+  for (const p of G.pings) {
+    const a = 1 - p.age / 3;
+    g.strokeStyle = role === 'hunt' ? `rgba(255,90,110,${a})` : `rgba(255,200,80,${a * .8})`;
+    g.lineWidth = 1 + p.loud * 3;
+    g.beginPath(); g.arc(sx(p.x), sy(p.y), (8 + p.age * 45) * Math.max(z, .5), 0, 7); g.stroke();
+  }
+  if (G.heli) {
+    g.strokeStyle = 'rgba(200,230,255,.5)'; g.lineWidth = 2;
+    g.beginPath(); g.arc(sx(G.heli.x), sy(G.heli.y), G.heli.r * z, 0, 7); g.stroke();
+  }
+
+  hud();
+}
+
+function arrow(target, color, label) {
+  const x = sx(target.x), y = sy(target.y);
+  if (x > 0 && x < vw && y > 80 && y < vh - 90) return;
+  const cx = vw / 2, cy = vh * .55, a = Math.atan2(y - cy, x - cx);
+  const px = clamp(cx + Math.cos(a) * vw, 26, vw - 26), py = clamp(cy + Math.sin(a) * vh, 92, vh - 100);
+  g.fillStyle = color; g.save(); g.translate(px, py); g.rotate(a);
+  g.beginPath(); g.moveTo(12, 0); g.lineTo(-8, -9); g.lineTo(-8, 9); g.fill(); g.restore();
+  g.font = '11px system-ui'; g.textAlign = 'center'; g.fillText(label, px, py + 22);
+}
+
+function hud() {
+  const d = G.driver;
+  g.textAlign = 'center';
+  g.fillStyle = '#fff'; g.font = '700 26px system-ui';
+  g.fillText(Math.ceil(Math.max(0, G.t)) + 's', vw / 2, 34);
+  const bw = Math.min(220, vw - 100);
+  const bar = (y, v, color, label) => {
+    g.fillStyle = 'rgba(255,255,255,.15)'; g.fillRect(vw / 2 - bw / 2, y, bw, 7);
+    g.fillStyle = color; g.fillRect(vw / 2 - bw / 2, y, bw * v, 7);
+    g.fillStyle = '#a8b4cc'; g.font = '10px system-ui'; g.textAlign = 'right';
+    g.fillText(label, vw / 2 - bw / 2 - 6, y + 7);
+  };
+  if (role === 'drive') {
+    bar(44, G.noise, G.noise > .6 ? '#ff4d6d' : '#ffc84d', 'NOISE');
+    bar(56, d.fuel, '#4db8ff', 'NITRO');
+    arrow(G.exit, '#2ee67a', 'safehouse');
+    for (const c of G.cops) if (dist(c, d) < 480) arrow(c, '#7fa4ff', 'siren');
+  }
+  g.textAlign = 'left'; g.font = '10px system-ui'; g.fillStyle = '#a8b4cc'; g.fillText(role === 'hunt' ? 'THEIR CAR' : 'CAR', 12, 22);
+  for (let i = 0; i < (role === 'hunt' ? 2 : 3); i++) { g.fillStyle = i < G.hp ? '#2ee67a' : 'rgba(255,255,255,.18)'; g.fillRect(12 + i * 16, 28, 12, 12); }
+  g.textAlign = 'center';
+  const status = G.seen ? 'SPOTTED' : G.msgT > 0 ? G.msg : role === 'drive' && G.noise === 0 ? 'silent' : '';
+  g.fillStyle = G.seen ? '#ff4d6d' : '#dfe7f5'; g.font = '700 15px system-ui';
+  g.fillText(status, vw / 2, role === 'drive' ? 84 : 56);
+  if (role === 'drive' && input.stick) {
+    const s = input.stick;
+    g.strokeStyle = 'rgba(255,255,255,.35)'; g.lineWidth = 2;
+    g.beginPath(); g.arc(s.ox, s.oy, 55, 0, 7); g.stroke();
+    g.fillStyle = 'rgba(255,255,255,.5)';
+    g.beginPath(); g.arc(s.ox + input.x * 55, s.oy + input.y * 55, 20, 0, 7); g.fill();
+  }
+}
+
+function syncButtons() {
+  for (const [id, k, name] of [['tBlock', 'block', 'Roadblock'], ['tSpike', 'spike', 'Spikes'], ['tHeli', 'heli', 'Chopper']]) {
+    const left = Math.ceil(G.cd[k]);
+    $(id).textContent = left ? name + ' ' + left : name;
+    $(id).disabled = !!left;
+  }
+}
+
+/* ---------- input ---------- */
+function setTool(t) {
+  tool = t;
+  for (const [id, k] of [['tCop', 'cop'], ['tBlock', 'block'], ['tSpike', 'spike'], ['tHeli', 'heli']]) $(id).classList.toggle('on', k === t);
+}
+$('tCop').onclick = () => setTool('cop');
+$('tBlock').onclick = () => setTool('block');
+$('tSpike').onclick = () => setTool('spike');
+$('tHeli').onclick = () => setTool('heli');
+
+function huntTap(px, py) {
+  const p = { x: clamp(px / cam.z + cam.x, 0, W), y: clamp(py / cam.z + cam.y, 0, H) };
+  if (tool === 'cop') {
+    // Send the two nearest cars that are not already on an order.
+    const free = [...G.cops].sort((a, b) => (a.ordered > 0) - (b.ordered > 0) || dist(a, p) - dist(b, p)).slice(0, 2);
+    for (const c of free) { c.target = nodeXY(...nearestNode(p)); c.ordered = 3; c.path = []; c.repath = 0; }
+    say('Units moving', 1);
+  } else if (tool === 'heli') {
+    G.heli = { x: p.x, y: p.y, r: 150, life: 5 }; G.cd.heli = 15; setTool('cop');
+  } else if (placeTrap(tool, p)) {
+    G.cd[tool] = tool === 'block' ? 9 : 7; setTool('cop');
+  } else say('Can\'t put it there', 1);
+}
+
+cv.addEventListener('pointerdown', e => {
+  if (!G || G.over) return;
+  if (role === 'hunt') return huntTap(e.clientX, e.clientY);
+  if (input.stick) return;
+  input.stick = { id: e.pointerId, ox: e.clientX, oy: e.clientY };
+  try { cv.setPointerCapture(e.pointerId); } catch {}
+});
+cv.addEventListener('pointermove', e => {
+  const s = input.stick;
+  if (!s || s.id !== e.pointerId) return;
+  let x = (e.clientX - s.ox) / 55, y = (e.clientY - s.oy) / 55;
+  const m = Math.hypot(x, y);
+  if (m > 1) { x /= m; y /= m; }
+  input.x = m < .15 ? 0 : x; input.y = m < .15 ? 0 : y;
+});
+const release = e => { if (input.stick && input.stick.id === e.pointerId) { input.stick = null; input.x = input.y = 0; } };
+cv.addEventListener('pointerup', release);
+cv.addEventListener('pointercancel', release);
+
+const nb = $('nitro');
+const nitro = v => { input.nitro = v; nb.classList.toggle('on', v); };
+nb.addEventListener('pointerdown', e => { e.preventDefault(); try { nb.setPointerCapture(e.pointerId); } catch {} nitro(true); });
+for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) nb.addEventListener(t, () => nitro(false));
+addEventListener('contextmenu', e => e.preventDefault());
+
+addEventListener('keydown', e => { input.keys[e.key.length === 1 ? e.key.toLowerCase() : e.key] = true; });
+addEventListener('keyup', e => { input.keys[e.key.length === 1 ? e.key.toLowerCase() : e.key] = false; });
+addEventListener('blur', () => { input.keys = {}; });
+
+/* ---------- screens ---------- */
+const HELP = {
+  drive: ['THE DRIVER', 'Drag anywhere to steer. A small push creeps silently. A full push is fast but can be heard. Nitro and hard turns are loudest. Reach the green safehouse before the time runs out, and watch out: three police rams wreck your car.'],
+  hunt: ['THE HUNTER', 'Red rings show where you heard the car. Tap the map to send your two nearest police cars there. Pick a roadblock, spikes or chopper, then tap a road ahead of the driver. Two rams wreck the getaway car. Stop it reaching the green safehouse.'],
+};
+let pending = 'drive';
+function showHelp(r) {
+  pending = r;
+  $('helpTitle').textContent = HELP[r][0]; $('helpText').textContent = HELP[r][1];
+  $('menu').hidden = true; $('end').hidden = true; $('help').hidden = false;
+}
+function start(r) {
+  try { actx = actx || new AudioContext(); actx.resume(); } catch {}
+  newGame(r); setTool('cop');
+  $('help').hidden = true; $('end').hidden = true;
+  $('driveBar').hidden = r !== 'drive'; $('huntBar').hidden = r !== 'hunt';
+}
+$('goDrive').onclick = () => showHelp('drive');
+$('goHunt').onclick = () => showHelp('hunt');
+$('start').onclick = () => start(pending);
+$('again').onclick = () => start(role);
+$('swap').onclick = () => showHelp(role === 'drive' ? 'hunt' : 'drive');
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+  if (G) { update(dt); draw(); if (role === 'hunt') syncButtons(); }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
