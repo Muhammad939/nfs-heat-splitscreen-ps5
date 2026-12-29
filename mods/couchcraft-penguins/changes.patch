@@ -1,8 +1,16 @@
 diff --git a/src/main/java/dev/couchcraft/CouchConfig.java b/src/main/java/dev/couchcraft/CouchConfig.java
-index f9164c6..080892d 100644
+index f9164c6..7a9e5b3 100644
 --- a/src/main/java/dev/couchcraft/CouchConfig.java
 +++ b/src/main/java/dev/couchcraft/CouchConfig.java
-@@ -36,6 +36,10 @@ public final class CouchConfig {
+@@ -30,12 +30,18 @@ public final class CouchConfig {
+ 	/** Full-tilt right stick turn speed, degrees per second. */
+ 	public float lookSpeedYaw = 280.0F;
+ 	public float lookSpeedPitch = 190.0F;
++	/** Multiplies both look speeds; changed with the Look speed button in Couch Co-op. */
++	public float lookSensitivity = 1.4F;
+ 	public boolean invertLookY = false;
+ 	public float stickDeadzone = 0.16F;
+ 	/** Full-tilt menu cursor speed, GUI pixels per second. */
  	public float cursorSpeed = 300.0F;
  	public boolean rumble = true;
  	public boolean showJoinHint = true;
@@ -36,6 +44,38 @@ index d7ccf73..3cac395 100644
  	public static boolean ready() {
  		return !CONTEXTS.isEmpty();
  	}
+diff --git a/src/main/java/dev/couchcraft/gui/CouchScreen.java b/src/main/java/dev/couchcraft/gui/CouchScreen.java
+index e062834..c057f2e 100644
+--- a/src/main/java/dev/couchcraft/gui/CouchScreen.java
++++ b/src/main/java/dev/couchcraft/gui/CouchScreen.java
+@@ -49,6 +49,7 @@ public final class CouchScreen extends OptionsSubScreen {
+ 	protected void addOptions() {
+ 		this.signature = signature();
+ 		this.refreshers.clear();
++		this.list.addBig(this.lookSpeedButton());
+ 		this.addPlayers();
+ 		this.addProfiles();
+ 		this.addControllers();
+@@ -57,6 +58,19 @@ public final class CouchScreen extends OptionsSubScreen {
+ 
+ 	// ---------------------------------------------------------------- players
+ 
++	private static Component lookSpeedLabel() {
++		return text("couchcraft.screen.look_speed", "Look speed: %s", Math.round(CouchConfig.get().lookSensitivity * 100) + "%");
++	}
++
++	private Button lookSpeedButton() {
++		return Button.builder(lookSpeedLabel(), button -> {
++			CouchConfig config = CouchConfig.get();
++			config.lookSensitivity = config.lookSensitivity >= 2.15F ? 1.0F : config.lookSensitivity + 0.4F;
++			CouchConfig.save();
++			button.setMessage(lookSpeedLabel());
++		}).width(310).build();
++	}
++
+ 	private void addPlayers() {
+ 		this.list.addHeader(text("couchcraft.screen.players", "Players"));
+ 		if (!Couch.ready()) {
 diff --git a/src/main/java/dev/couchcraft/gui/ProfileSelectScreen.java b/src/main/java/dev/couchcraft/gui/ProfileSelectScreen.java
 index 3e25698..06a78fb 100644
 --- a/src/main/java/dev/couchcraft/gui/ProfileSelectScreen.java
@@ -117,6 +157,33 @@ index 3e25698..06a78fb 100644
  			null
  		));
  	}
+diff --git a/src/main/java/dev/couchcraft/input/PadController.java b/src/main/java/dev/couchcraft/input/PadController.java
+index 9c1386e..9b08bd3 100644
+--- a/src/main/java/dev/couchcraft/input/PadController.java
++++ b/src/main/java/dev/couchcraft/input/PadController.java
+@@ -89,7 +89,7 @@ public final class PadController {
+ 
+ 	public void frame(final Minecraft minecraft) {
+ 		long now = Util.getNanos();
+-		float dt = Math.clamp((now - this.lastFrameNanos) / 1.0E9F, 0.0F, 0.1F);
++		float dt = Math.clamp((now - this.lastFrameNanos) / 1.0E9F, 0.0F, 0.25F);
+ 		this.lastFrameNanos = now;
+ 		Gamepad pad = this.context.pad;
+ 		if (pad == null) {
+@@ -180,8 +180,11 @@ public final class PadController {
+ 
+ 	private void look(final LocalPlayer player, final Gamepad pad, final float dt) {
+ 		CouchConfig config = CouchConfig.get();
+-		float x = PadMath.curve(pad.rightX(), config.stickDeadzone);
+-		float y = PadMath.curve(pad.rightY(), config.stickDeadzone);
++		float[] stick = PadMath.radial(pad.rightX(), pad.rightY(), config.stickDeadzone);
++		// Gentler than a square curve, which turned at under a fifth of full speed with the stick half way.
++		float boost = (float)Math.pow(Math.hypot(stick[0], stick[1]), 0.4) * config.lookSensitivity;
++		float x = stick[0] * boost;
++		float y = stick[1] * boost;
+ 		if (x == 0.0F && y == 0.0F) {
+ 			return;
+ 		}
 diff --git a/src/main/java/dev/couchcraft/mixin/OptionsMixin.java b/src/main/java/dev/couchcraft/mixin/OptionsMixin.java
 new file mode 100644
 index 0000000..81655bf
@@ -255,7 +322,7 @@ index 7b2dcd9..7e36e13 100644
  
 diff --git a/src/main/java/dev/couchcraft/profile/Skins.java b/src/main/java/dev/couchcraft/profile/Skins.java
 new file mode 100644
-index 0000000..4818909
+index 0000000..ec3369f
 --- /dev/null
 +++ b/src/main/java/dev/couchcraft/profile/Skins.java
 @@ -0,0 +1,124 @@
@@ -285,7 +352,7 @@ index 0000000..4818909
 + */
 +public final class Skins {
 +	private static final Logger LOGGER = LogUtils.getLogger();
-+	private static final String[] BUNDLED = {"penguin", "blue_penguin", "pink_penguin"};
++	private static final String[] BUNDLED = {"elegant_penguin", "penguin", "blue_penguin", "pink_penguin"};
 +	private static final Set<Identifier> REGISTERED = new HashSet<>();
 +
 +	private Skins() {
@@ -406,6 +473,64 @@ zgLjP#E;^rnR@JA!*ul}T%8Fl3UTVSJ9OJj@_igo<7R>xr_jBe>z2>do<#{i-zL=-Y
 zwIIKYUqDRH;Lj`n+P`-cZaOkDXz(bM9;}`Gn%$UPqhYDpelaG91s|4wn1AmIBZI;}
 zqll`{fee#WJb`FstGUXvx*fZY$W3BmSYXg#npcv?#RAd65TNJKxBN5%gAV%###hyw
 UjvD`y_yUshboFyt=akR{0Mch_=>Px#
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/couchcraft/textures/skins/elegant_penguin.png b/src/main/resources/assets/couchcraft/textures/skins/elegant_penguin.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..b11cb07c7d888f1b44f0c59a46f65e59228eb50e
+GIT binary patch
+literal 2532
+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
 
 literal 0
 HcmV?d00001
