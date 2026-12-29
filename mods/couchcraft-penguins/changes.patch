@@ -1,0 +1,456 @@
+diff --git a/src/main/java/dev/couchcraft/CouchConfig.java b/src/main/java/dev/couchcraft/CouchConfig.java
+index f9164c6..080892d 100644
+--- a/src/main/java/dev/couchcraft/CouchConfig.java
++++ b/src/main/java/dev/couchcraft/CouchConfig.java
+@@ -36,6 +36,10 @@ public final class CouchConfig {
+ 	public float cursorSpeed = 300.0F;
+ 	public boolean rumble = true;
+ 	public boolean showJoinHint = true;
++	/** Lowers render distance and clouds while friends are playing. Your saved video settings are not changed. */
++	public boolean performanceMode = true;
++	public int renderDistanceTwoPlayers = 8;
++	public int renderDistanceThreeOrMore = 5;
+ 
+ 	public static CouchConfig get() {
+ 		return instance;
+diff --git a/src/main/java/dev/couchcraft/context/Couch.java b/src/main/java/dev/couchcraft/context/Couch.java
+index d7ccf73..3cac395 100644
+--- a/src/main/java/dev/couchcraft/context/Couch.java
++++ b/src/main/java/dev/couchcraft/context/Couch.java
+@@ -60,6 +60,18 @@ public final class Couch {
+ 
+ 	// ---------------------------------------------------------------- lifecycle
+ 
++	/** Players currently on the couch, the host included. */
++	public static int playerCount() {
++		int count = 0;
++		for (PlayerContext context : CONTEXTS) {
++			if (!context.isRemoved()) {
++				count++;
++			}
++		}
++
++		return count;
++	}
++
+ 	public static boolean ready() {
+ 		return !CONTEXTS.isEmpty();
+ 	}
+diff --git a/src/main/java/dev/couchcraft/gui/ProfileSelectScreen.java b/src/main/java/dev/couchcraft/gui/ProfileSelectScreen.java
+index 3e25698..06a78fb 100644
+--- a/src/main/java/dev/couchcraft/gui/ProfileSelectScreen.java
++++ b/src/main/java/dev/couchcraft/gui/ProfileSelectScreen.java
+@@ -3,6 +3,7 @@ package dev.couchcraft.gui;
+ import dev.couchcraft.context.PlayerContext;
+ import dev.couchcraft.profile.Profile;
+ import dev.couchcraft.profile.Profiles;
++import dev.couchcraft.profile.Skins;
+ import java.util.function.Consumer;
+ import net.minecraft.ChatFormatting;
+ import net.minecraft.client.Minecraft;
+@@ -27,6 +28,8 @@ public final class ProfileSelectScreen extends OptionsSubScreen implements Curso
+ 	private final Runnable onCancel;
+ 	private @Nullable AbstractWidget cursorTarget;
+ 	private boolean done;
++	/** A profile made on this screen, offered first so its skin can be picked before playing. */
++	private @Nullable Profile created;
+ 
+ 	/**
+ 	 * @param joining   the player who is choosing, shown in the title; null when someone picks for a new player
+@@ -61,7 +64,7 @@ public final class ProfileSelectScreen extends OptionsSubScreen implements Curso
+ 
+ 	@Override
+ 	protected void addOptions() {
+-		Profile suggested = Profiles.suggestFor(this.deviceKey);
++		Profile suggested = this.created != null ? this.created : Profiles.suggestFor(this.deviceKey);
+ 		if (suggested != null) {
+ 			MutableComponent play = Component.translatableWithFallback("couchcraft.profiles.play", "Play as %s", suggested.name());
+ 			if (this.deviceKey != null && this.deviceKey.equals(suggested.lastDevice())) {
+@@ -71,6 +74,7 @@ public final class ProfileSelectScreen extends OptionsSubScreen implements Curso
+ 			Button playButton = Button.builder(play, button -> this.choose(suggested)).width(310).build();
+ 			this.list.addBig(playButton);
+ 			this.cursorTarget = playButton;
++			this.list.addBig(this.skinButton(suggested, 310));
+ 		}
+ 
+ 		this.list.addHeader(Component.translatableWithFallback("couchcraft.profiles.saved", "Saved profiles"));
+@@ -88,6 +92,11 @@ public final class ProfileSelectScreen extends OptionsSubScreen implements Curso
+ 				.build();
+ 			rename.active = user == null;
+ 			this.list.addSmall(pick, rename);
++			if (profile != suggested) {
++				Button skin = this.skinButton(profile, 150);
++				skin.active = user == null;
++				this.list.addSmall(skin, null);
++			}
+ 		}
+ 
+ 		Button create = Button.builder(Component.translatableWithFallback("couchcraft.profiles.new", "New profile"), button -> this.createNew())
+@@ -100,6 +109,17 @@ public final class ProfileSelectScreen extends OptionsSubScreen implements Curso
+ 		this.list.addSmall(create, null);
+ 	}
+ 
++	private Button skinButton(final Profile profile, final int width) {
++		return Button.builder(skinLabel(profile), button -> {
++			Profiles.setSkin(profile, Skins.next(profile.skin()));
++			button.setMessage(skinLabel(profile));
++		}).width(width).build();
++	}
++
++	private static Component skinLabel(final Profile profile) {
++		return Component.translatableWithFallback("couchcraft.profiles.skin", "Skin: %s", Skins.label(profile.skin()));
++	}
++
+ 	@Override
+ 	protected void addFooter() {
+ 		this.layout.addToFooter(Button.builder(CommonComponents.GUI_CANCEL, button -> this.onClose()).width(200).build());
+@@ -118,7 +138,11 @@ public final class ProfileSelectScreen extends OptionsSubScreen implements Curso
+ 			Component.translatableWithFallback("couchcraft.profiles.new_title", "New profile"),
+ 			Profiles.suggestName(),
+ 			null,
+-			name -> this.choose(Profiles.create(name)),
++			name -> {
++				ProfileSelectScreen next = (ProfileSelectScreen)this.copy();
++				next.created = Profiles.create(name);
++				this.minecraft.gui.setScreen(next);
++			},
+ 			null
+ 		));
+ 	}
+diff --git a/src/main/java/dev/couchcraft/mixin/OptionsMixin.java b/src/main/java/dev/couchcraft/mixin/OptionsMixin.java
+new file mode 100644
+index 0000000..81655bf
+--- /dev/null
++++ b/src/main/java/dev/couchcraft/mixin/OptionsMixin.java
+@@ -0,0 +1,30 @@
++package dev.couchcraft.mixin;
++
++import com.llamalad7.mixinextras.injector.ModifyReturnValue;
++import dev.couchcraft.CouchConfig;
++import dev.couchcraft.context.Couch;
++import net.minecraft.client.CloudStatus;
++import net.minecraft.client.Options;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++
++/** Every player draws the world again, so the settings that cost the most are capped while the couch is shared. */
++@Mixin(Options.class)
++public abstract class OptionsMixin {
++	@ModifyReturnValue(method = "getEffectiveRenderDistance", at = @At("RETURN"))
++	private int couchcraft$capRenderDistance(final int original) {
++		CouchConfig config = CouchConfig.get();
++		int players = Couch.playerCount();
++		if (!config.performanceMode || players < 2) {
++			return original;
++		}
++
++		int cap = players == 2 ? config.renderDistanceTwoPlayers : config.renderDistanceThreeOrMore;
++		return Math.min(original, Math.max(2, cap));
++	}
++
++	@ModifyReturnValue(method = "getCloudStatus", at = @At("RETURN"))
++	private CloudStatus couchcraft$noCloudsForACrowd(final CloudStatus original) {
++		return CouchConfig.get().performanceMode && Couch.playerCount() > 2 ? CloudStatus.OFF : original;
++	}
++}
+diff --git a/src/main/java/dev/couchcraft/mixin/PlayerInfoMixin.java b/src/main/java/dev/couchcraft/mixin/PlayerInfoMixin.java
+new file mode 100644
+index 0000000..8b3ba19
+--- /dev/null
++++ b/src/main/java/dev/couchcraft/mixin/PlayerInfoMixin.java
+@@ -0,0 +1,24 @@
++package dev.couchcraft.mixin;
++
++import com.llamalad7.mixinextras.injector.ModifyReturnValue;
++import com.mojang.authlib.GameProfile;
++import dev.couchcraft.profile.Skins;
++import net.minecraft.client.multiplayer.PlayerInfo;
++import net.minecraft.world.entity.player.PlayerSkin;
++import org.spongepowered.asm.mixin.Final;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Shadow;
++import org.spongepowered.asm.mixin.injection.At;
++
++/** Dresses couch guests in the skin chosen for their profile, in every player's view. */
++@Mixin(PlayerInfo.class)
++public abstract class PlayerInfoMixin {
++	@Shadow
++	@Final
++	private GameProfile profile;
++
++	@ModifyReturnValue(method = "getSkin", at = @At("RETURN"))
++	private PlayerSkin couchcraft$chosenSkin(final PlayerSkin original) {
++		return Skins.apply(this.profile.id(), original);
++	}
++}
+diff --git a/src/main/java/dev/couchcraft/profile/Profile.java b/src/main/java/dev/couchcraft/profile/Profile.java
+index 33c827c..11cb889 100644
+--- a/src/main/java/dev/couchcraft/profile/Profile.java
++++ b/src/main/java/dev/couchcraft/profile/Profile.java
+@@ -13,6 +13,8 @@ public final class Profile {
+ 	/** The controller this profile last played with, used to pre-select it when that controller joins again. */
+ 	@Nullable String lastDevice;
+ 	long lastPlayed;
++	/** Chosen skin texture id, or null for the normal Minecraft skin. */
++	@Nullable String skin;
+ 
+ 	Profile(final UUID id, final String name) {
+ 		this.id = id;
+@@ -27,6 +29,10 @@ public final class Profile {
+ 		return this.name;
+ 	}
+ 
++	public @Nullable String skin() {
++		return this.skin;
++	}
++
+ 	public @Nullable String lastDevice() {
+ 		return this.lastDevice;
+ 	}
+diff --git a/src/main/java/dev/couchcraft/profile/Profiles.java b/src/main/java/dev/couchcraft/profile/Profiles.java
+index 7b2dcd9..7e36e13 100644
+--- a/src/main/java/dev/couchcraft/profile/Profiles.java
++++ b/src/main/java/dev/couchcraft/profile/Profiles.java
+@@ -48,6 +48,23 @@ public final class Profiles {
+ 		return sorted;
+ 	}
+ 
++	/** The skin chosen for the profile with this player id. Called while drawing, so it does not sort or copy. */
++	public static @Nullable String skinFor(final UUID id) {
++		ensureLoaded();
++		for (Profile profile : PROFILES) {
++			if (profile.id.equals(id)) {
++				return profile.skin;
++			}
++		}
++
++		return null;
++	}
++
++	public static void setSkin(final Profile profile, final @Nullable String skin) {
++		profile.skin = skin;
++		save();
++	}
++
+ 	/** The player currently using {@code profile}, if any. */
+ 	public static @Nullable PlayerContext playerUsing(final Profile profile) {
+ 		if (!Couch.ready()) {
+@@ -197,6 +214,7 @@ public final class Profiles {
+ 					Profile profile = new Profile(UUID.fromString(json.get("id").getAsString()), json.get("name").getAsString());
+ 					profile.lastDevice = json.has("lastDevice") ? json.get("lastDevice").getAsString() : null;
+ 					profile.lastPlayed = json.has("lastPlayed") ? json.get("lastPlayed").getAsLong() : 0L;
++					profile.skin = json.has("skin") ? json.get("skin").getAsString() : null;
+ 					PROFILES.add(profile);
+ 				}
+ 
+@@ -234,6 +252,9 @@ public final class Profiles {
+ 			}
+ 
+ 			json.addProperty("lastPlayed", profile.lastPlayed);
++			if (profile.skin != null) {
++				json.addProperty("skin", profile.skin);
++			}
+ 			array.add(json);
+ 		}
+ 
+diff --git a/src/main/java/dev/couchcraft/profile/Skins.java b/src/main/java/dev/couchcraft/profile/Skins.java
+new file mode 100644
+index 0000000..4818909
+--- /dev/null
++++ b/src/main/java/dev/couchcraft/profile/Skins.java
+@@ -0,0 +1,124 @@
++package dev.couchcraft.profile;
++
++import com.mojang.blaze3d.platform.NativeImage;
++import com.mojang.logging.LogUtils;
++import java.io.IOException;
++import java.io.InputStream;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Set;
++import java.util.UUID;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.renderer.texture.DynamicTexture;
++import net.minecraft.core.ClientAsset;
++import net.minecraft.resources.Identifier;
++import net.minecraft.world.entity.player.PlayerModelType;
++import net.minecraft.world.entity.player.PlayerSkin;
++import org.jspecify.annotations.Nullable;
++import org.slf4j.Logger;
++
++/**
++ * Skins a profile can wear: the penguins shipped in this jar, plus any 64x64 classic-arm PNG a resource pack puts in
++ * {@code assets/<namespace>/textures/skins/}.
++ */
++public final class Skins {
++	private static final Logger LOGGER = LogUtils.getLogger();
++	private static final String[] BUNDLED = {"penguin", "blue_penguin", "pink_penguin"};
++	private static final Set<Identifier> REGISTERED = new HashSet<>();
++
++	private Skins() {
++	}
++
++	private static Identifier bundledId(final String name) {
++		return Identifier.fromNamespaceAndPath("couchcraft", "textures/skins/" + name + ".png");
++	}
++
++	/** Mod files are not a resource pack without Fabric API, so the bundled skins are uploaded by hand. */
++	private static void registerBundled() {
++		for (String name : BUNDLED) {
++			Identifier id = bundledId(name);
++			if (REGISTERED.contains(id)) {
++				continue;
++			}
++
++			try (InputStream in = Skins.class.getResourceAsStream("/assets/couchcraft/textures/skins/" + name + ".png")) {
++				NativeImage image = NativeImage.read(in);
++				Minecraft.getInstance().getTextureManager().register(id, new DynamicTexture(id::toString, image));
++				REGISTERED.add(id);
++			} catch (IOException | RuntimeException e) {
++				LOGGER.warn("[Couchcraft] Could not load the {} skin", name, e);
++			}
++		}
++	}
++
++	/** Every skin on offer, bundled ones first. */
++	public static List<Identifier> all() {
++		registerBundled();
++		List<Identifier> skins = new ArrayList<>(REGISTERED);
++		skins.sort((a, b) -> Integer.compare(order(a), order(b)));
++		Minecraft.getInstance().getResourceManager()
++			.listResources("textures/skins", id -> id.getPath().endsWith(".png"))
++			.keySet()
++			.stream()
++			.filter(id -> !REGISTERED.contains(id))
++			.sorted()
++			.forEach(skins::add);
++		return skins;
++	}
++
++	private static int order(final Identifier id) {
++		for (int i = 0; i < BUNDLED.length; i++) {
++			if (bundledId(BUNDLED[i]).equals(id)) {
++				return i;
++			}
++		}
++
++		return BUNDLED.length;
++	}
++
++	public static String label(final @Nullable String skin) {
++		if (skin == null) {
++			return "Default";
++		}
++
++		String name = skin.substring(skin.lastIndexOf('/') + 1).replace(".png", "").replace('_', ' ');
++		return name.isEmpty() ? skin : Character.toUpperCase(name.charAt(0)) + name.substring(1);
++	}
++
++	/** Default, then each skin in turn, then Default again. */
++	public static @Nullable String next(final @Nullable String skin) {
++		List<Identifier> skins = all();
++		int index = -1;
++		for (int i = 0; i < skins.size(); i++) {
++			if (skins.get(i).toString().equals(skin)) {
++				index = i;
++			}
++		}
++
++		return index + 1 < skins.size() ? skins.get(index + 1).toString() : null;
++	}
++
++	/** {@code original} wearing the skin chosen for this player, or {@code original} if they have none. */
++	public static PlayerSkin apply(final UUID playerId, final PlayerSkin original) {
++		String chosen = Profiles.skinFor(playerId);
++		if (chosen == null) {
++			return original;
++		}
++
++		Identifier id = Identifier.tryParse(chosen);
++		if (id == null) {
++			return original;
++		}
++
++		registerBundled();
++		// A skin from a resource pack that has since been removed falls back to the normal one.
++		if (!REGISTERED.contains(id) && Minecraft.getInstance().getResourceManager().getResource(id).isEmpty()) {
++			return original;
++		}
++
++		return new PlayerSkin(
++			new ClientAsset.ResourceTexture(id, id), original.cape(), original.elytra(), PlayerModelType.WIDE, original.secure()
++		);
++	}
++}
+diff --git a/src/main/resources/assets/couchcraft/lang/en_us.json b/src/main/resources/assets/couchcraft/lang/en_us.json
+index 1bda640..cffe5d1 100644
+--- a/src/main/resources/assets/couchcraft/lang/en_us.json
++++ b/src/main/resources/assets/couchcraft/lang/en_us.json
+@@ -10,6 +10,7 @@
+ 	"couchcraft.profiles.play": "Play as %s",
+ 	"couchcraft.profiles.saved": "Saved profiles",
+ 	"couchcraft.profiles.rename": "Rename",
++	"couchcraft.profiles.skin": "Skin: %s",
+ 	"couchcraft.profiles.new": "New profile",
+ 	"couchcraft.profiles.new_title": "New profile",
+ 	"couchcraft.profiles.rename_title": "Rename %s",
+diff --git a/src/main/resources/assets/couchcraft/textures/skins/blue_penguin.png b/src/main/resources/assets/couchcraft/textures/skins/blue_penguin.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d14304f65708a026caf4fe06009859d0a4cec12
+GIT binary patch
+literal 283
+zcmeAS@N?(olHy`uVBq!ia0vp^4j|0I1|(Ny7TyC=k33x*Ln`LHz3I!<<RH=Tknh2&
+z($nXzytHyW-Yxc)hxs7e*@=aJW<PJuUl?%4CbearpK@$|zg6n7d-b0gf%<`foz3I!
+zgLjP#E;^rnR@JA!*ul}T%8Fl3UTVSJ9OJj@_igo<7R>xr_jBe>z2>do<#{i-zL=-Y
+zwIIKYUqDRH;Lj`n+P`-cZaOkDXz(bM9;}`Gn%$UPqhYDpelaG91s|4wn1AmIBZI;}
+zqll`{fee#WJb`FstGUXvx*fZY$W3BmSYXg#npcv?#RAd65TNJKxBN5%gAV%###hyw
+UjvD`y_yUshboFyt=akR{0Mch_=>Px#
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/couchcraft/textures/skins/penguin.png b/src/main/resources/assets/couchcraft/textures/skins/penguin.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..fed2ffd9214729d87aff4c6b939bcc42e48634f4
+GIT binary patch
+literal 280
+zcmeAS@N?(olHy`uVBq!ia0vp^4j|0I1|(Ny7TyC=_dQ)4Ln`LHy?L6e$w8taQ2sz@
+zcII8@?^7-=nwuzaV}Yen-*!v+KisWJ&!z}Qg$kQqkDhH5{C@v$pk5$o5N2MI_u+#B
+zgOb?KihXv*Wic!cvGH#G{=6UV=9u62-&YS5Fn_!E=gg&g&1=8Q^ImX&F<+Z2A%l-!
+zKupiz&#Uvbe=jNAbYx`E;87?&=sfu~yD_^)!&bBXqD&AQJ}mz*|K1%&28Dk{5!Igq
+z878TC0@2D=bCqdzJ9ZtDo5aMhz@R}lujCyU3q%J)fSyC&^3x0qYuG=qNd_<Uedjk@
+P5hUg5>gTe~DWM4f0n%kZ
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/couchcraft/textures/skins/pink_penguin.png b/src/main/resources/assets/couchcraft/textures/skins/pink_penguin.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..bda15ee34b4b477e1724bf5c61097cee3f7ca99d
+GIT binary patch
+literal 283
+zcmeAS@N?(olHy`uVBq!ia0vp^4j|0I1|(Ny7TyC=k33x*Ln`LHz3I!<<RH=Tknh2&
+z(&w)-)>?(LcZ$8`VLr%qc4Fb5+0R?^7Y3ZMNo|?ur);}!yH)D3d-b0gf%<`foz3I!
+zgLjP#E;^rnR@JA!*ul}T%8Fl3UTVSJ9OJj@_igo<7R>xr_jBe>z2>do<#{i-zL=-Y
+zwIIKYUqDRH;Lj`n+P`-cZaOkDXz(bM9;}`Gn%$UPqhYDpelaG91s|4wn1AmIBZI;}
+zqll`{fee#WJb`FstGUXvx*fZY$W3BmSYXg#npcv?#RAd65TNJKxBN5%gAV%#MukFV
+U)~~x(HG-r(UHx3vIVCg!0P>b-ZU6uP
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/couchcraft.mixins.json b/src/main/resources/couchcraft.mixins.json
+index 7c76681..9291c9a 100644
+--- a/src/main/resources/couchcraft.mixins.json
++++ b/src/main/resources/couchcraft.mixins.json
+@@ -13,7 +13,9 @@
+ 		"LevelExtractorMixin",
+ 		"MinecraftMixin",
+ 		"MouseHandlerMixin",
++		"OptionsMixin",
+ 		"PauseScreenMixin",
++		"PlayerInfoMixin",
+ 		"PacketProcessorMixin",
+ 		"ScreenshotMixin",
+ 		"SDLEventHandlerMixin",
