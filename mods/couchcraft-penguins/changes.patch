@@ -50,10 +50,21 @@ index d7ccf73..ca0708d 100644
  			if (!minecraft.isGameLoadFinished()) {
  				return;
 diff --git a/src/main/java/dev/couchcraft/gui/CouchScreen.java b/src/main/java/dev/couchcraft/gui/CouchScreen.java
-index e062834..870dfbc 100644
+index e062834..fd7b663 100644
 --- a/src/main/java/dev/couchcraft/gui/CouchScreen.java
 +++ b/src/main/java/dev/couchcraft/gui/CouchScreen.java
-@@ -227,24 +227,14 @@ public final class CouchScreen extends OptionsSubScreen {
+@@ -105,6 +105,10 @@ public final class CouchScreen extends OptionsSubScreen {
+ 			}
+ 		}).width(150).build();
+ 		this.list.addSmall(selector, vibrate);
++		AbstractWidget sensitivity = SensitivityWidget.create(context);
++		if (sensitivity != null) {
++			this.list.addSmall(label(text("couchcraft.screen.sensitivity", "Stick sensitivity")), sensitivity);
++		}
+ 
+ 		this.refreshers.add(() -> {
+ 			name.setMessage(playerLabel(context));
+@@ -227,24 +231,13 @@ public final class CouchScreen extends OptionsSubScreen {
  		CouchConfig config = CouchConfig.get();
  		this.list.addHeader(text("couchcraft.screen.settings", "Controller settings"));
  		this.list.addSmall(
@@ -69,10 +80,10 @@ index e062834..870dfbc 100644
 -				},
 -				value -> Math.round(value) + "°/s"
 -			),
-+			// Minecraft's own slider, so the pad and the Controls menu share one setting.
-+			this.minecraft.options.sensitivity().createButton(this.minecraft.options),
  			CycleButton.onOffBuilder(config.invertLookY)
- 				.create(text("couchcraft.screen.invert", "Invert look"), (button, value) -> config.invertLookY = value)
+-				.create(text("couchcraft.screen.invert", "Invert look"), (button, value) -> config.invertLookY = value)
++				.create(text("couchcraft.screen.invert", "Invert look"), (button, value) -> config.invertLookY = value),
++			null
  		);
  		this.list.addSmall(
  			new CouchSlider(
@@ -81,6 +92,49 @@ index e062834..870dfbc 100644
  				value -> Math.round(value * 100.0) + "%"
  			),
  			new CouchSlider(
+diff --git a/src/main/java/dev/couchcraft/gui/SensitivityWidget.java b/src/main/java/dev/couchcraft/gui/SensitivityWidget.java
+new file mode 100644
+index 0000000..28d24f5
+--- /dev/null
++++ b/src/main/java/dev/couchcraft/gui/SensitivityWidget.java
+@@ -0,0 +1,37 @@
++package dev.couchcraft.gui;
++
++import dev.couchcraft.context.PlayerContext;
++import dev.couchcraft.profile.Profile;
++import dev.couchcraft.profile.Profiles;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.components.AbstractWidget;
++import net.minecraft.network.chat.Component;
++import org.jspecify.annotations.Nullable;
++
++/** The stick sensitivity control for one player: P1 has Minecraft's own setting, each guest has a separate one. */
++public final class SensitivityWidget {
++	private SensitivityWidget() {
++	}
++
++	/** Null while a guest is still choosing a profile. */
++	public static @Nullable AbstractWidget create(final PlayerContext context) {
++		if (context.primary) {
++			Minecraft minecraft = Minecraft.getInstance();
++			return minecraft.options.sensitivity().createButton(minecraft.options);
++		}
++
++		Profile profile = context.profile;
++		if (profile == null) {
++			return null;
++		}
++
++		return new CouchSlider(
++			Component.translatableWithFallback("couchcraft.screen.my_sensitivity", "%s sensitivity", profile.name()),
++			0.0,
++			1.0,
++			profile::sensitivity,
++			value -> Profiles.setSensitivity(profile, value),
++			value -> Math.round(value * 200.0) + "%"
++		);
++	}
++}
 diff --git a/src/main/java/dev/couchcraft/input/CouchInput.java b/src/main/java/dev/couchcraft/input/CouchInput.java
 index 7aec3cb..358de8d 100644
 --- a/src/main/java/dev/couchcraft/input/CouchInput.java
@@ -95,10 +149,18 @@ index 7aec3cb..358de8d 100644
  		float forward = -stick[1];
  		if (left == 0.0F && forward == 0.0F) {
 diff --git a/src/main/java/dev/couchcraft/input/PadController.java b/src/main/java/dev/couchcraft/input/PadController.java
-index 9c1386e..c71a457 100644
+index 9c1386e..e46fe7c 100644
 --- a/src/main/java/dev/couchcraft/input/PadController.java
 +++ b/src/main/java/dev/couchcraft/input/PadController.java
-@@ -17,6 +17,7 @@ import net.minecraft.client.gui.screens.Screen;
+@@ -5,6 +5,7 @@ import com.mojang.blaze3d.platform.Window;
+ import dev.couchcraft.CouchConfig;
+ import dev.couchcraft.context.Couch;
+ import dev.couchcraft.context.PlayerContext;
++import dev.couchcraft.profile.Profile;
+ import dev.couchcraft.context.VirtualWindow;
+ import dev.couchcraft.gui.CursorHint;
+ import net.minecraft.client.gui.components.AbstractWidget;
+@@ -17,6 +18,7 @@ import net.minecraft.client.gui.screens.Screen;
  import net.minecraft.client.input.KeyEvent;
  import net.minecraft.client.input.MouseButtonInfo;
  import net.minecraft.client.player.LocalPlayer;
@@ -106,7 +168,7 @@ index 9c1386e..c71a457 100644
  import net.minecraft.util.Util;
  import net.minecraft.world.entity.player.Inventory;
  import org.jspecify.annotations.Nullable;
-@@ -47,6 +48,14 @@ public final class PadController {
+@@ -47,6 +49,14 @@ public final class PadController {
  	/** Frames left to wait for a {@link CursorHint} target to get its position (list rows are placed when drawn). */
  	private int hintFramesLeft;
  	private long lastPadActivityNanos;
@@ -121,7 +183,7 @@ index 9c1386e..c71a457 100644
  
  	public PadController(final PlayerContext context) {
  		this.context = context;
-@@ -54,16 +63,14 @@ public final class PadController {
+@@ -54,16 +64,14 @@ public final class PadController {
  
  	/** Gameplay key bindings driven by face buttons, sticks and triggers. */
  	private enum Binding {
@@ -142,7 +204,7 @@ index 9c1386e..c71a457 100644
  
  		final int button;
  
-@@ -74,14 +81,11 @@ public final class PadController {
+@@ -74,14 +82,11 @@ public final class PadController {
  		KeyMapping mapping(final Options options) {
  			return switch (this) {
  				case JUMP -> options.keyJump;
@@ -158,7 +220,7 @@ index 9c1386e..c71a457 100644
  				case SWAP_HANDS -> options.keySwapOffhand;
  			};
  		}
-@@ -89,7 +93,7 @@ public final class PadController {
+@@ -89,7 +94,7 @@ public final class PadController {
  
  	public void frame(final Minecraft minecraft) {
  		long now = Util.getNanos();
@@ -167,7 +229,7 @@ index 9c1386e..c71a457 100644
  		this.lastFrameNanos = now;
  		Gamepad pad = this.context.pad;
  		if (pad == null) {
-@@ -170,6 +174,13 @@ public final class PadController {
+@@ -170,6 +175,13 @@ public final class PadController {
  			}
  		}
  
@@ -181,7 +243,7 @@ index 9c1386e..c71a457 100644
  		if (pad.pressed(Gamepad.START)) {
  			minecraft.pauseGame(false);
  			return;
-@@ -178,22 +189,85 @@ public final class PadController {
+@@ -178,22 +190,87 @@ public final class PadController {
  		this.look(player, pad, dt);
  	}
  
@@ -262,7 +324,9 @@ index 9c1386e..c71a457 100644
 +		boolean aiming = using == ItemUseAnimation.BOW || using == ItemUseAnimation.CROSSBOW || using == ItemUseAnimation.TRIDENT;
 +		float scale = player.isScoping() ? 0.2F : aiming ? 0.6F : 1.0F;
 +		// Minecraft's own Sensitivity slider, with the same response the mouse gets: 100% on the slider is 1x.
-+		double slider = Minecraft.getInstance().options.sensitivity().get() * 0.6 + 0.2;
++		Profile profile = this.context.profile;
++		double own = this.context.primary ? Minecraft.getInstance().options.sensitivity().get() : profile == null ? 0.5 : profile.sensitivity();
++		double slider = own * 0.6 + 0.2;
 +		double sensitivity = slider * slider * slider * 8.0;
 +		double yawDegrees = x * LOOK_SPEED_YAW * sensitivity * dt * scale;
 +		double pitchDegrees = y * LOOK_SPEED_PITCH * sensitivity * dt * scale * (config.invertLookY ? -1.0F : 1.0F);
@@ -276,7 +340,7 @@ index 9c1386e..c71a457 100644
  		for (Binding binding : Binding.values()) {
  			if (this.holding[binding.ordinal()]) {
  				binding.mapping(options).setDown(false);
-@@ -248,8 +322,8 @@ public final class PadController {
+@@ -248,8 +325,8 @@ public final class PadController {
  		}
  
  		CouchConfig config = CouchConfig.get();
@@ -287,7 +351,7 @@ index 9c1386e..c71a457 100644
  		double dx = sx * config.cursorSpeed * screenPerGui * dt;
  		double dy = sy * config.cursorSpeed * screenPerGui * dt;
  		double slot = 18.0 * screenPerGui;
-@@ -279,10 +353,10 @@ public final class PadController {
+@@ -279,10 +356,10 @@ public final class PadController {
  
  		long handle = window.handle();
  		this.mirrorButton(minecraft, pad, handle, Gamepad.A, MOUSE_LEFT, 0);
@@ -373,6 +437,91 @@ index 0000000..ed406f9
 +		return CouchConfig.get().performanceMode && Couch.playerCount() > 1 ? CloudStatus.OFF : original;
 +	}
 +}
+diff --git a/src/main/java/dev/couchcraft/mixin/PauseScreenMixin.java b/src/main/java/dev/couchcraft/mixin/PauseScreenMixin.java
+index 724effe..2ccdfab 100644
+--- a/src/main/java/dev/couchcraft/mixin/PauseScreenMixin.java
++++ b/src/main/java/dev/couchcraft/mixin/PauseScreenMixin.java
+@@ -1,7 +1,11 @@
+ package dev.couchcraft.mixin;
+ 
+ import com.llamalad7.mixinextras.sugar.Local;
++import dev.couchcraft.context.Couch;
++import dev.couchcraft.context.PlayerContext;
+ import dev.couchcraft.gui.CouchScreen;
++import dev.couchcraft.gui.SensitivityWidget;
++import net.minecraft.client.gui.components.AbstractWidget;
+ import net.minecraft.client.gui.components.Button;
+ import net.minecraft.client.gui.layouts.GridLayout;
+ import net.minecraft.client.gui.screens.PauseScreen;
+@@ -33,5 +37,12 @@ public abstract class PauseScreenMixin extends Screen {
+ 				.build(),
+ 			2
+ 		);
++
++		PlayerContext player = Couch.current();
++		AbstractWidget sensitivity = player == null ? null : SensitivityWidget.create(player);
++		if (sensitivity != null) {
++			sensitivity.setWidth(204);
++			helper.addChild(sensitivity, 2);
++		}
+ 	}
+ }
+diff --git a/src/main/java/dev/couchcraft/profile/Profile.java b/src/main/java/dev/couchcraft/profile/Profile.java
+index 33c827c..78c2420 100644
+--- a/src/main/java/dev/couchcraft/profile/Profile.java
++++ b/src/main/java/dev/couchcraft/profile/Profile.java
+@@ -13,6 +13,8 @@ public final class Profile {
+ 	/** The controller this profile last played with, used to pre-select it when that controller joins again. */
+ 	@Nullable String lastDevice;
+ 	long lastPlayed;
++	/** This player's own stick sensitivity, on the same 0..1 scale as Minecraft's slider. */
++	double sensitivity = 0.5;
+ 
+ 	Profile(final UUID id, final String name) {
+ 		this.id = id;
+@@ -27,6 +29,10 @@ public final class Profile {
+ 		return this.name;
+ 	}
+ 
++	public double sensitivity() {
++		return this.sensitivity;
++	}
++
+ 	public @Nullable String lastDevice() {
+ 		return this.lastDevice;
+ 	}
+diff --git a/src/main/java/dev/couchcraft/profile/Profiles.java b/src/main/java/dev/couchcraft/profile/Profiles.java
+index 7b2dcd9..ef8b933 100644
+--- a/src/main/java/dev/couchcraft/profile/Profiles.java
++++ b/src/main/java/dev/couchcraft/profile/Profiles.java
+@@ -48,6 +48,11 @@ public final class Profiles {
+ 		return sorted;
+ 	}
+ 
++	public static void setSensitivity(final Profile profile, final double sensitivity) {
++		profile.sensitivity = sensitivity;
++		save();
++	}
++
+ 	/** The player currently using {@code profile}, if any. */
+ 	public static @Nullable PlayerContext playerUsing(final Profile profile) {
+ 		if (!Couch.ready()) {
+@@ -197,6 +202,7 @@ public final class Profiles {
+ 					Profile profile = new Profile(UUID.fromString(json.get("id").getAsString()), json.get("name").getAsString());
+ 					profile.lastDevice = json.has("lastDevice") ? json.get("lastDevice").getAsString() : null;
+ 					profile.lastPlayed = json.has("lastPlayed") ? json.get("lastPlayed").getAsLong() : 0L;
++					profile.sensitivity = json.has("sensitivity") ? json.get("sensitivity").getAsDouble() : 0.5;
+ 					PROFILES.add(profile);
+ 				}
+ 
+@@ -234,6 +240,7 @@ public final class Profiles {
+ 			}
+ 
+ 			json.addProperty("lastPlayed", profile.lastPlayed);
++			json.addProperty("sensitivity", profile.sensitivity);
+ 			array.add(json);
+ 		}
+ 
 diff --git a/src/main/resources/couchcraft.mixins.json b/src/main/resources/couchcraft.mixins.json
 index 7c76681..2b42a7e 100644
 --- a/src/main/resources/couchcraft.mixins.json
